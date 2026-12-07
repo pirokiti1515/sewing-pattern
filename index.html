@@ -505,6 +505,26 @@
     body.printing-sheet #print-sheet { display: block !important; position: absolute; left: 0; top: 0; }
     body.printing-sheet #print-sheet svg { display: block; }
   }
+  /* 写真から取り込み */
+  #pi-shade { display:none; position:fixed; inset:0; background:rgba(15,23,42,.6); z-index:62; }
+  #pi-shade.show { display:block; }
+  #pi-dlg { display:none; position:fixed; z-index:63; inset:3vh 2vw; background:#fff; border-radius:10px;
+    box-shadow:0 20px 60px rgba(0,0,0,.35); flex-direction:column; overflow:hidden; }
+  #pi-dlg.show { display:flex; }
+  #pi-dlg .pi-head { background:#1f2937; color:#fff; padding:9px 12px; font-size:14px; font-weight:600;
+    display:flex; align-items:center; justify-content:space-between; flex:none; }
+  #pi-dlg .pi-head button { background:none; border:none; color:#cbd5e1; font-size:15px; cursor:pointer; padding:2px 6px; }
+  #pi-note { padding:8px 14px; font-size:13px; color:#374151; background:#f9fafb; border-bottom:1px solid #e5e7eb; line-height:1.6; flex:none; }
+  #pi-dlg .pi-stage { flex:1; min-height:0; position:relative; background:#374151; }
+  #pi-cv { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; cursor:crosshair; }
+  #pi-dlg .pi-foot { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:10px 14px;
+    border-top:1px solid #e5e7eb; font-size:13px; color:#1f2937; flex:none; }
+  #pi-dlg .pi-foot input[type=number] { width:64px; }
+  #pi-dlg .pi-foot .sp { flex:1; }
+  #pi-dlg .pi-primary { background:#2563eb; color:#fff; border:none; padding:8px 18px; border-radius:6px; font-weight:600; cursor:pointer; }
+  #pi-dlg .pi-primary:disabled { background:#9ca3af; cursor:default; }
+  #pi-count { color:#b45309; }
+  #pi-teach.on { background:#f97316; color:#fff; border-color:#f97316; }
 </style>
 </head>
 <body>
@@ -706,10 +726,39 @@
         <button id="btn-save">💾 保存</button>
         <button id="btn-saveas">💾 別名で保存…</button>
         <button id="btn-load">📂 開く（1つずつ）</button>
+        <button id="btn-photo">📷 写真から取り込み</button>
         <button id="btn-print">🖨 印刷</button>
       </div>
     </div>
     <input type="file" id="file-input" accept=".json" style="display:none">
+    <input type="file" id="pi-file" accept="image/*" style="display:none">
+  </div>
+
+  <!-- 写真から取り込み -->
+  <div id="pi-shade"></div>
+  <div id="pi-dlg" role="dialog" aria-label="写真から取り込み">
+    <div class="pi-head"><span id="pi-title">📷 写真から取り込み</span><button id="pi-x" title="閉じる">✕</button></div>
+    <div id="pi-note"></div>
+    <div class="pi-stage"><canvas id="pi-cv"></canvas></div>
+    <div class="pi-foot" id="pi-foot1">
+      <span>基準の大きさ</span>
+      <input type="number" id="pi-ra" value="210" min="10" step="1"> ×
+      <input type="number" id="pi-rb" value="297" min="10" step="1"> mm
+      <button type="button" data-pi-ref="210,297">A4</button>
+      <button type="button" data-pi-ref="297,420">A3</button>
+      <button type="button" data-pi-ref="182,257">B5</button>
+      <span class="sp"></span>
+      <button type="button" id="pi-next" class="pi-primary">次へ →</button>
+    </div>
+    <div class="pi-foot" id="pi-foot2" style="display:none">
+      <button type="button" id="pi-back-btn">← 戻る</button>
+      <button type="button" id="pi-teach">🎯 型紙の色を教える</button>
+      <button type="button" id="pi-teach-reset" style="display:none" title="教えた色を忘れて自動に戻す">自動に戻す</button>
+      <label>感度 <input type="range" id="pi-sens" min="-60" max="60" value="0"></label>
+      <span id="pi-count"></span>
+      <span class="sp"></span>
+      <button type="button" id="pi-go" class="pi-primary">取り込む</button>
+    </div>
   </div>
 
   <!-- 設定（新しく作るものの初期値） -->
@@ -8605,6 +8654,1281 @@ fitView();
       + "（プライベートウィンドウを使っている場合は、ふつうの窓で開き直すと直ります）");
   }
 })();
+
+// ===== 写真から取り込み（型紙の写真 → パーツ）=====
+// 流れ：① 写真に一緒に写した「寸法がわかる四角」（A4の紙など）の四隅を合わせる
+//         → 射影変換で「真上から見た実寸の画像」に直す（1mm＝ppmピクセル）
+//       ② 背景の色との違いで型紙を切り抜き、外形をなぞって曲線に当てはめ、パーツにする
+// 外部ライブラリは使わない（Wi-Fiが切れてもファイル版で動くように）。
+const PHOTO = { src:null, srcCv:null, sw:0, sh:0, corners:[], step:1, warp:null, warpCv:null,
+  found:[], drag:-1, grab:null, vw:null, dpr:1 };
+const phEl = (id)=>document.getElementById(id);
+
+function phSetSource(cv){
+  PHOTO.srcCv = cv; PHOTO.sw = cv.width; PHOTO.sh = cv.height;
+  PHOTO.src = cv.getContext("2d").getImageData(0, 0, cv.width, cv.height);
+  const w = cv.width, h = cv.height;
+  const auto = phAutoCorners();
+  PHOTO.auto = !!auto;
+  PHOTO.corners = auto || [{x:w*.3,y:h*.3},{x:w*.7,y:h*.3},{x:w*.7,y:h*.7},{x:w*.3,y:h*.7}];
+  PHOTO.warp = null; PHOTO.found = [];
+  phOpen(1);
+}
+phEl("btn-photo").addEventListener("click", ()=> phEl("pi-file").click());
+phEl("pi-file").addEventListener("change", (e)=>{
+  const f = e.target.files && e.target.files[0]; e.target.value = "";
+  if (!f) return;
+  const url = URL.createObjectURL(f), im = new Image();
+  im.onload = ()=>{
+    // iPhoneの写真(4032×3024)のままだと重いので、長い辺1800pxに縮める
+    const k = Math.min(1, 1800/Math.max(im.naturalWidth, im.naturalHeight));
+    const cv = document.createElement("canvas");
+    cv.width = Math.max(1, Math.round(im.naturalWidth*k));
+    cv.height = Math.max(1, Math.round(im.naturalHeight*k));
+    cv.getContext("2d").drawImage(im, 0, 0, cv.width, cv.height);
+    URL.revokeObjectURL(url);
+    phSetSource(cv);
+  };
+  im.onerror = ()=>{ URL.revokeObjectURL(url);
+    toast("この画像は開けませんでした（HEICならJPEGにしてから読み込んでください）"); };
+  im.src = url;
+});
+
+const PH_NOTE1 = "写真に一緒に写した<b>基準の四角（A4の紙など）</b>の四隅に、オレンジの丸を4つとも合わせてください。"
+  + "丸をつかむと拡大鏡が出ます。下に基準の実際の大きさを入れたら「次へ」。";
+const PH_NOTE2 = "見つかった型紙が<b>青</b>で囲まれています。クリック（タップ）で取り込む／取り込まないを切り替えます。"
+  + "うまく拾えない時は<b>「🎯 型紙の色を教える」</b>を押して型紙をタップするか、「感度」を動かしてください。";
+function phOpen(step){
+  PHOTO.step = step;
+  phEl("pi-shade").classList.add("show"); phEl("pi-dlg").classList.add("show");
+  phEl("pi-foot1").style.display = step===1 ? "" : "none";
+  phEl("pi-foot2").style.display = step===2 ? "" : "none";
+  phEl("pi-title").textContent = step===1 ? "📷 写真から取り込み　① 基準の四隅を合わせる"
+                                          : "📷 写真から取り込み　② 取り込む型紙を選ぶ";
+  phEl("pi-note").innerHTML = step===2 ? PH_NOTE2
+    : (PHOTO.auto ? "<b>白い紙を自動で見つけて、四隅に丸を置きました。</b>ずれていたら丸をドラッグして直してください。" : PH_NOTE1);
+  phResize();
+}
+function phClose(){
+  phEl("pi-shade").classList.remove("show"); phEl("pi-dlg").classList.remove("show");
+  PHOTO.drag = -1;
+}
+const phOpenNow = ()=> phEl("pi-dlg").classList.contains("show");
+function phResize(){
+  const cv = phEl("pi-cv"), st = cv.parentElement, dpr = window.devicePixelRatio || 1;
+  cv.width = Math.max(1, Math.round(st.clientWidth*dpr));
+  cv.height = Math.max(1, Math.round(st.clientHeight*dpr));
+  PHOTO.dpr = dpr; phDraw();
+}
+window.addEventListener("resize", ()=>{ if (phOpenNow()) phResize(); });
+// 画像を枠いっぱいに収める表示の倍率と位置（CSSピクセル）
+function phFit(cw, ch){
+  const st = phEl("pi-cv").parentElement, W = st.clientWidth, H = st.clientHeight, m = 16;
+  const s = Math.max(1e-6, Math.min((W-2*m)/cw, (H-2*m)/ch));
+  PHOTO.vw = { s, ox:(W-cw*s)/2, oy:(H-ch*s)/2, W, H };
+}
+function phDraw(){
+  const cv = phEl("pi-cv"), g = cv.getContext("2d"), dpr = PHOTO.dpr;
+  g.setTransform(1,0,0,1,0,0); g.fillStyle = "#374151"; g.fillRect(0,0,cv.width,cv.height);
+  g.setTransform(dpr,0,0,dpr,0,0);
+  if (PHOTO.step===1) phDraw1(g); else phDraw2(g);
+}
+// 4つの点を「左上→右上→右下→左下」に並べ直す（どの順に置いても同じ結果になるように）
+function phSortCorners(cs){
+  const cx = cs.reduce((s,p)=>s+p.x,0)/4, cy = cs.reduce((s,p)=>s+p.y,0)/4;
+  const s = cs.slice().sort((a,b)=>Math.atan2(a.y-cy,a.x-cx) - Math.atan2(b.y-cy,b.x-cx));
+  let k = 0; for (let i=1;i<4;i++) if (s[i].x+s[i].y < s[k].x+s[k].y) k = i;
+  return [0,1,2,3].map(i=>s[(k+i)%4]);
+}
+function phDraw1(g){
+  if (!PHOTO.srcCv) return;
+  phFit(PHOTO.sw, PHOTO.sh); const v = PHOTO.vw;
+  g.drawImage(PHOTO.srcCv, v.ox, v.oy, PHOTO.sw*v.s, PHOTO.sh*v.s);
+  const S = (p)=>({ x:v.ox+p.x*v.s, y:v.oy+p.y*v.s });
+  const c = phSortCorners(PHOTO.corners).map(S);
+  g.beginPath(); c.forEach((p,i)=> i ? g.lineTo(p.x,p.y) : g.moveTo(p.x,p.y)); g.closePath();
+  g.fillStyle = "rgba(249,115,22,.15)"; g.fill();
+  g.strokeStyle = "#f97316"; g.lineWidth = 2; g.stroke();
+  PHOTO.corners.forEach((p,i)=>{
+    const q = S(p);
+    g.beginPath(); g.arc(q.x, q.y, 12, 0, Math.PI*2);
+    g.fillStyle = i===PHOTO.drag ? "rgba(249,115,22,.45)" : "rgba(255,255,255,.3)"; g.fill();
+    g.lineWidth = 2.5; g.strokeStyle = "#f97316"; g.stroke();
+    g.beginPath(); g.moveTo(q.x-5,q.y); g.lineTo(q.x+5,q.y); g.moveTo(q.x,q.y-5); g.lineTo(q.x,q.y+5);
+    g.strokeStyle = "#111"; g.lineWidth = 1; g.stroke();
+  });
+  if (PHOTO.drag >= 0) phLoupe(g);
+}
+// 拡大鏡：指で隠れる角を、画面の隅に4倍で見せる
+function phLoupe(g){
+  const p = PHOTO.corners[PHOTO.drag], v = PHOTO.vw, R = 78, z = v.s*4;
+  const sx = v.ox + p.x*v.s;
+  const cx = sx < v.W/2 ? v.W - R - 14 : R + 14, cy = R + 14;
+  g.save(); g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.clip();
+  g.fillStyle = "#111"; g.fillRect(cx-R, cy-R, 2*R, 2*R);
+  g.drawImage(PHOTO.srcCv, p.x - R/z, p.y - R/z, 2*R/z, 2*R/z, cx-R, cy-R, 2*R, 2*R);
+  g.restore();
+  g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.lineWidth = 3; g.strokeStyle = "#f97316"; g.stroke();
+  g.beginPath(); g.moveTo(cx-R,cy); g.lineTo(cx+R,cy); g.moveTo(cx,cy-R); g.lineTo(cx,cy+R);
+  g.lineWidth = 1; g.strokeStyle = "rgba(249,115,22,.9)"; g.stroke();
+}
+function phDraw2(g){
+  const wp = PHOTO.warp; if (!wp) return;
+  phFit(wp.w, wp.h); const v = PHOTO.vw;
+  g.drawImage(PHOTO.warpCv, v.ox, v.oy, wp.w*v.s, wp.h*v.s);
+  const k = wp.ppm*v.s;
+  const T = (x,y)=>[ v.ox + (x-wp.ox)*k, v.oy + (y-wp.oy)*k ];
+  // 基準の四角（ここが実寸の物差し）
+  g.setLineDash([6,4]); g.strokeStyle = "#f97316"; g.lineWidth = 1.5;
+  const [rx,ry] = T(0,0); g.strokeRect(rx, ry, wp.W*k, wp.H*k); g.setLineDash([]);
+  g.font = "12px sans-serif";
+  for (const f of PHOTO.found){
+    const nd = f.nodes, n = nd.length;
+    g.beginPath();
+    for (let i=0;i<=n;i++){
+      const B = nd[i%n];
+      if (i===0){ g.moveTo(...T(B.x,B.y)); continue; }
+      const A = nd[i-1];
+      if (A.hOut || B.hIn){
+        const c1 = A.hOut ? T(A.x+A.hOut.x, A.y+A.hOut.y) : T(A.x,A.y);
+        const c2 = B.hIn ? T(B.x+B.hIn.x, B.y+B.hIn.y) : T(B.x,B.y);
+        g.bezierCurveTo(c1[0],c1[1],c2[0],c2[1],...T(B.x,B.y));
+      } else g.lineTo(...T(B.x,B.y));
+    }
+    g.closePath();
+    if (f.sel){
+      g.fillStyle = "rgba(37,99,235,.28)"; g.fill();
+      g.strokeStyle = "#2563eb"; g.lineWidth = 2.5; g.stroke();
+      g.fillStyle = "#fff"; g.strokeStyle = "#2563eb"; g.lineWidth = 1;
+      for (const p of nd){ const [x,y] = T(p.x,p.y); g.fillRect(x-2.5,y-2.5,5,5); g.strokeRect(x-2.5,y-2.5,5,5); }
+    } else {
+      g.setLineDash([5,4]); g.strokeStyle = "#e5e7eb"; g.lineWidth = 1.5; g.stroke(); g.setLineDash([]);
+    }
+    const [lx,ly] = T(f.bb.x0, f.bb.y0);
+    const label = Math.round(f.bb.x1-f.bb.x0) + "×" + Math.round(f.bb.y1-f.bb.y0) + "mm" + (f.isRef ? "（基準）" : "");
+    const tw = g.measureText(label).width;
+    g.fillStyle = f.sel ? "#2563eb" : "rgba(55,65,81,.85)"; g.fillRect(lx, ly-18, tw+8, 16);
+    g.fillStyle = "#fff"; g.fillText(label, lx+4, ly-6);
+  }
+  const n = PHOTO.found.filter(f=>f.sel).length;
+  phEl("pi-go").textContent = "取り込む（" + n + "個）";
+  phEl("pi-go").disabled = !n;
+  phEl("pi-count").textContent = PHOTO.found.length ? "" : "型紙が見つかりません。感度を上げてみてください";
+}
+
+const phCv = phEl("pi-cv");
+function phLocal(e){ const r = phCv.getBoundingClientRect(); return { x:e.clientX-r.left, y:e.clientY-r.top }; }
+phCv.addEventListener("pointerdown", (e)=>{
+  const m = phLocal(e), v = PHOTO.vw; if (!v) return;
+  if (PHOTO.step===1){
+    let best = -1, bd = 40;   // 指でも当たるように広め
+    PHOTO.corners.forEach((p,i)=>{ const d = Math.hypot(v.ox+p.x*v.s-m.x, v.oy+p.y*v.s-m.y); if (d<bd){ bd=d; best=i; } });
+    if (best < 0) return;
+    const p = PHOTO.corners[best];
+    PHOTO.drag = best; PHOTO.grab = { x: p.x - (m.x-v.ox)/v.s, y: p.y - (m.y-v.oy)/v.s };  // つかんだ所からずれないように
+    phCv.setPointerCapture(e.pointerId); e.preventDefault(); phDraw();
+  } else if (PHOTO.warp){
+    const wp = PHOTO.warp;
+    const X = wp.ox + (m.x-v.ox)/v.s/wp.ppm, Y = wp.oy + (m.y-v.oy)/v.s/wp.ppm;
+    if (PHOTO.teach){
+      PHOTO.teach = false;
+      if (phTeachAt(X, Y)){ PHOTO.found = []; phEl("pi-sens").value = 0; phDetect(); }
+      phTeachUI(); phDraw(); return;
+    }
+    let hit = null;
+    for (const f of PHOTO.found) if (phInRing(f.ring, X, Y) && (!hit || f.area < hit.area)) hit = f;
+    if (hit){ hit.sel = !hit.sel; phDraw(); }
+  }
+});
+phCv.addEventListener("pointermove", (e)=>{
+  if (PHOTO.drag < 0) return;
+  const m = phLocal(e), v = PHOTO.vw, p = PHOTO.corners[PHOTO.drag];
+  p.x = Math.max(0, Math.min(PHOTO.sw, (m.x-v.ox)/v.s + PHOTO.grab.x));
+  p.y = Math.max(0, Math.min(PHOTO.sh, (m.y-v.oy)/v.s + PHOTO.grab.y));
+  phDraw();
+});
+const phUp = ()=>{ if (PHOTO.drag >= 0){ PHOTO.drag = -1; phDraw(); } };
+phCv.addEventListener("pointerup", phUp);
+phCv.addEventListener("pointercancel", phUp);
+
+phEl("pi-x").addEventListener("click", phClose);
+document.querySelectorAll("[data-pi-ref]").forEach(b=> b.addEventListener("click", ()=>{
+  const [a,c] = b.dataset.piRef.split(","); phEl("pi-ra").value = a; phEl("pi-rb").value = c;
+}));
+phEl("pi-next").addEventListener("click", ()=>{
+  const a = +phEl("pi-ra").value, b = +phEl("pi-rb").value;
+  if (!(a>0 && b>0)){ toast("基準の大きさ（mm）を入れてください"); return; }
+  if (!phWarp(a, b)){ toast("四隅の位置がおかしいようです。置き直してください"); return; }
+  phOpen(2); phDetect(); phDraw();
+});
+phEl("pi-back-btn").addEventListener("click", ()=> phOpen(1));
+let phSensTimer = null;
+phEl("pi-sens").addEventListener("input", ()=>{
+  clearTimeout(phSensTimer); phSensTimer = setTimeout(()=>{ phDetect(); phDraw(); }, 60);
+});
+phEl("pi-go").addEventListener("click", phImport);
+phEl("pi-teach").addEventListener("click", ()=>{ PHOTO.teach = !PHOTO.teach; phTeachUI(); });
+phEl("pi-teach-reset").addEventListener("click", ()=>{
+  const wp = PHOTO.warp; if (!wp) return;
+  // 教えた色を忘れて、自動の判定に戻す（色の差を計算し直す）
+  for (let i=0;i<wp.w*wp.h;i++){
+    if (!wp.valid[i]) continue;
+    const o = i*3; let d = Infinity;
+    for (const c of wp.bgs) d = Math.min(d, Math.hypot(wp.fb[o]-c[0], wp.fb[o+1]-c[1], wp.fb[o+2]-c[2]));
+    wp.dist[i] = d > 255 ? 255 : d|0;
+  }
+  wp.fgs = []; wp.taps = []; wp.otsu = wp.autoOtsu; PHOTO.teach = false; PHOTO.found = [];
+  phEl("pi-sens").value = 0; phTeachUI(); phDetect(); phDraw();
+});
+// 開いている間は、裏の図面のショートカット（Delete・⌘Zなど）を効かせない
+window.addEventListener("keydown", (e)=>{
+  if (!phOpenNow()) return;
+  if (e.key==="Escape") phClose();
+  e.stopPropagation();
+}, true);
+
+// --- 射影変換 ---
+// 4点の対応から 3×3 の変換（h[8]=1）を解く。d = H·s
+function phHomog(s, d){
+  const A = [], b = [];
+  for (let i=0;i<4;i++){
+    const x = s[i].x, y = s[i].y, X = d[i].x, Y = d[i].y;
+    A.push([x,y,1,0,0,0,-x*X,-y*X]); b.push(X);
+    A.push([0,0,0,x,y,1,-x*Y,-y*Y]); b.push(Y);
+  }
+  for (let c=0;c<8;c++){
+    let p = c; for (let r=c+1;r<8;r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    [A[c],A[p]] = [A[p],A[c]]; [b[c],b[p]] = [b[p],b[c]];
+    const v = A[c][c]; if (Math.abs(v) < 1e-12) return null;
+    for (let r=0;r<8;r++){
+      if (r===c) continue; const f = A[r][c]/v; if (!f) continue;
+      for (let k=c;k<8;k++) A[r][k] -= f*A[c][k];
+      b[r] -= f*b[c];
+    }
+  }
+  const h = b.map((v,i)=>v/A[i][i]); h.push(1);
+  return h.every(Number.isFinite) ? h : null;
+}
+function phApply(h, x, y){
+  const w = h[6]*x + h[7]*y + h[8];
+  return { x:(h[0]*x+h[1]*y+h[2])/w, y:(h[3]*x+h[4]*y+h[5])/w, w };
+}
+// 写真を「真上から見た実寸の画像」に作り直す。背景の色と、各画素の背景との色の差も求めておく。
+function phWarp(a, b){
+  const c = phSortCorners(PHOTO.corners);
+  const L = (p,q)=>Math.hypot(p.x-q.x, p.y-q.y);
+  const horiz = L(c[0],c[1]) + L(c[2],c[3]), vert = L(c[1],c[2]) + L(c[3],c[0]);
+  if (horiz < 20 || vert < 20) return false;
+  // 縦横の取り違えを防ぐ：写真の中で長いほうの辺に、長いほうの寸法を当てる
+  const lo = Math.min(a,b), hi = Math.max(a,b);
+  const W = horiz >= vert ? hi : lo, H = horiz >= vert ? lo : hi;
+  const dst = [{x:0,y:0},{x:W,y:0},{x:W,y:H},{x:0,y:H}];
+  const fwd = phHomog(c, dst), inv = phHomog(dst, c);
+  if (!fwd || !inv) return false;
+  const sw = PHOTO.sw, sh = PHOTO.sh, Lm = Math.max(W,H);
+  const s0 = Math.sign(phApply(fwd, c[0].x, c[0].y).w) || 1;
+  let minx = 0, miny = 0, maxx = W, maxy = H;
+  for (let i=0;i<=24;i++){
+    const t = i/24;
+    for (const [x,y] of [[t*sw,0],[t*sw,sh],[0,t*sh],[sw,t*sh]]){
+      const q = phApply(fwd, x, y);
+      if (q.w*s0 <= 0 || !Number.isFinite(q.x) || !Number.isFinite(q.y)) continue;
+      minx = Math.min(minx,q.x); miny = Math.min(miny,q.y); maxx = Math.max(maxx,q.x); maxy = Math.max(maxy,q.y);
+    }
+  }
+  minx = Math.max(minx, -3*Lm); miny = Math.max(miny, -3*Lm);
+  maxx = Math.min(maxx, W+3*Lm); maxy = Math.min(maxy, H+3*Lm);
+  const bw = maxx-minx, bh = maxy-miny;
+  const srcPpm = (horiz+vert) / (2*(W+H));      // 基準のところで 1mm が元写真の何ピクセルか
+  const ppm = Math.min(2, srcPpm*1.25, 2400/Math.max(bw,bh), Math.sqrt(5e6/(bw*bh)));
+  const w = Math.max(1, Math.round(bw*ppm)), h = Math.max(1, Math.round(bh*ppm));
+  const S = PHOTO.src.data, rgb = new Uint8ClampedArray(w*h*3), valid = new Uint8Array(w*h);
+  for (let y=0;y<h;y++){
+    const Y = miny + (y+.5)/ppm;
+    for (let x=0;x<w;x++){
+      const X = minx + (x+.5)/ppm;
+      const d = inv[6]*X + inv[7]*Y + inv[8]; if (d <= 0) continue;
+      const sx = (inv[0]*X+inv[1]*Y+inv[2])/d - .5, sy = (inv[3]*X+inv[4]*Y+inv[5])/d - .5;
+      if (!(sx >= 0 && sy >= 0 && sx <= sw-1 && sy <= sh-1)) continue;
+      const x0 = sx|0, y0 = sy|0, fx = sx-x0, fy = sy-y0;
+      const x1 = Math.min(x0+1, sw-1), y1 = Math.min(y0+1, sh-1);
+      const i00 = (y0*sw+x0)*4, i10 = (y0*sw+x1)*4, i01 = (y1*sw+x0)*4, i11 = (y1*sw+x1)*4, o = (y*w+x)*3;
+      for (let k=0;k<3;k++)
+        rgb[o+k] = (S[i00+k]*(1-fx) + S[i10+k]*fx)*(1-fy) + (S[i01+k]*(1-fx) + S[i11+k]*fx)*fy;
+      valid[y*w+x] = 1;
+    }
+  }
+  // 木目や布の柄に負けないよう、色を少しぼかしてから判定する（約1.5mm）
+  const fb = phBlurFeat(rgb, valid, w, h, Math.max(1, Math.round(1.5*ppm)));
+  // 背景の色＝写真のふち沿いの色（型紙は写真の内側に置いてあるはず）。
+  // 木の床のように明るい板・暗い板が混ざるので、1色ではなく代表色を4つ取る（k-means）
+  const B = 6, samp = [];
+  const ok = (x,y)=> x>=0 && y>=0 && x<w && y<h && valid[y*w+x];
+  for (let y=0;y<h;y+=2) for (let x=0;x<w;x+=2){
+    if (!valid[y*w+x]) continue;
+    if (ok(x-B,y) && ok(x+B,y) && ok(x,y-B) && ok(x,y+B)) continue;
+    const o = (y*w+x)*3; samp.push([fb[o], fb[o+1], fb[o+2]]);
+  }
+  const bgs = phKMeans(samp, 4);
+  const dist = new Uint8Array(w*h), hist = new Float64Array(256);
+  for (let i=0;i<w*h;i++){
+    if (!valid[i]) continue;
+    const o = i*3; let d = Infinity;
+    for (const c of bgs) d = Math.min(d, Math.hypot(fb[o]-c[0], fb[o+1]-c[1], fb[o+2]-c[2]));
+    const v = d > 255 ? 255 : d|0; dist[i] = v;
+    // 基準の白い紙は背景とかけ離れているので、境目を決める集計からは外す
+    // （入れると「紙」と「それ以外」に分けてしまい、地味な色の型紙が背景側に入る）
+    const X = minx + ((i % w)+.5)/ppm, Y = miny + (((i / w)|0)+.5)/ppm;
+    if (X > -8 && X < W+8 && Y > -8 && Y < H+8) continue;
+    hist[v]++;
+  }
+  // 大津の方法：「背景に近い色」と「違う色」の2つに分ける境目を自動で決める
+  let total = 0, sum = 0; for (let i=0;i<256;i++){ total += hist[i]; sum += i*hist[i]; }
+  let wB = 0, sB = 0, best = -1, otsu = 40;
+  for (let t=0;t<256;t++){
+    wB += hist[t]; if (!wB) continue;
+    const wF = total - wB; if (!wF) break;
+    sB += t*hist[t];
+    const mB = sB/wB, mF = (sum-sB)/wF, between = wB*wF*(mB-mF)*(mB-mF);
+    if (between > best){ best = between; otsu = t; }
+  }
+  // 確認用の画像
+  const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  const cx = cv.getContext("2d"), id = cx.createImageData(w, h);
+  for (let i=0;i<w*h;i++){ id.data[i*4]=rgb[i*3]; id.data[i*4+1]=rgb[i*3+1]; id.data[i*4+2]=rgb[i*3+2]; id.data[i*4+3]=valid[i]?255:0; }
+  cx.putImageData(id, 0, 0);
+  PHOTO.warpCv = cv;
+  PHOTO.warp = { w, h, ppm, ox:minx, oy:miny, W, H, valid, dist, otsu: Math.max(8, otsu), autoOtsu: Math.max(8, otsu), fb, bgs, fgs: [] };
+  PHOTO.teach = false; phTeachUI();
+  PHOTO.found = [];
+  return true;
+}
+
+// 色を「明るさは弱め・色みは強め」の目盛りに直し、ぼかす。
+// 明るさの差を弱めるのは、木目の明暗や影を型紙と間違えないため（白い紙と灰色の床の差くらいは十分残る）
+function phBlurFeat(rgb, valid, w, h, r){
+  const f = new Float32Array(w*h*3), cnt = new Float32Array(w*h);
+  for (let i=0;i<w*h;i++){
+    if (!valid[i]) continue;
+    const R = rgb[i*3], G = rgb[i*3+1], Bc = rgb[i*3+2];
+    const Y = 0.299*R + 0.587*G + 0.114*Bc;
+    f[i*3] = 0.4*Y; f[i*3+1] = 2*(Bc - Y)*0.564; f[i*3+2] = 2*(R - Y)*0.713; cnt[i] = 1;
+  }
+  // 横→縦の順に、窓の中の平均を取る（写真の外＝無効な所は数えない）
+  const pass = (src, c, horiz)=>{
+    const out = new Float32Array(w*h*3), oc = new Float32Array(w*h);
+    const L = horiz ? w : h, M = horiz ? h : w;
+    const P = new Float64Array((L+1)*4);
+    for (let m=0;m<M;m++){
+      for (let l=0;l<L;l++){
+        const i = horiz ? m*w+l : l*w+m;
+        P[(l+1)*4]   = P[l*4]   + src[i*3];
+        P[(l+1)*4+1] = P[l*4+1] + src[i*3+1];
+        P[(l+1)*4+2] = P[l*4+2] + src[i*3+2];
+        P[(l+1)*4+3] = P[l*4+3] + c[i];
+      }
+      for (let l=0;l<L;l++){
+        const i = horiz ? m*w+l : l*w+m, a = Math.max(0,l-r)*4, b = Math.min(L,l+r+1)*4;
+        out[i*3] = P[b]-P[a]; out[i*3+1] = P[b+1]-P[a+1]; out[i*3+2] = P[b+2]-P[a+2]; oc[i] = P[b+3]-P[a+3];
+      }
+    }
+    return [out, oc];
+  };
+  const [h1, c1] = pass(f, cnt, true), [v1, c2] = pass(h1, c1, false);
+  for (let i=0;i<w*h;i++){ const c = c2[i] || 1; v1[i*3] /= c; v1[i*3+1] /= c; v1[i*3+2] /= c; }
+  return v1;
+}
+// 代表色をk個えらぶ（k-means）。明るさ順に散らして始める
+function phKMeans(pts, k){
+  if (!pts.length) return [[0,0,0]];
+  const sorted = pts.slice().sort((a,b)=>a[0]-b[0]);
+  let C = []; for (let j=0;j<k;j++) C.push(sorted[Math.min(sorted.length-1, Math.floor((j+.5)/k*sorted.length))].slice());
+  for (let it=0; it<10; it++){
+    const S = C.map(()=>[0,0,0,0]);
+    for (const p of pts){
+      let bj = 0, bd = Infinity;
+      for (let j=0;j<C.length;j++){ const d = (p[0]-C[j][0])**2 + (p[1]-C[j][1])**2 + (p[2]-C[j][2])**2; if (d<bd){ bd=d; bj=j; } }
+      S[bj][0]+=p[0]; S[bj][1]+=p[1]; S[bj][2]+=p[2]; S[bj][3]++;
+    }
+    C = C.map((c,j)=> S[j][3] ? [S[j][0]/S[j][3], S[j][1]/S[j][3], S[j][2]/S[j][3]] : c);
+  }
+  // ふち沿いにたまたま型紙の端が入っても、それを背景扱いしないよう、ごく少数の色は捨てる
+  const cntOf = C.map(()=>0);
+  for (const p of pts){ let bj=0, bd=Infinity; for (let j=0;j<C.length;j++){ const d=(p[0]-C[j][0])**2+(p[1]-C[j][1])**2+(p[2]-C[j][2])**2; if(d<bd){bd=d;bj=j;} } cntOf[bj]++; }
+  const keep = C.filter((c,j)=> cntOf[j] >= pts.length*0.08);
+  return keep.length ? keep : C;
+}
+// 写真の中から白い紙（基準）を探して、四隅を返す。見つからなければ null
+function phAutoCorners(){
+  const d = PHOTO.src.data, w = PHOTO.sw, h = PHOTO.sh, N = w*h;
+  const m = new Uint8Array(N);
+  for (let i=0;i<N;i++){
+    const o = i*4, r = d[o], g = d[o+1], b = d[o+2], lo = Math.min(r,g,b);
+    m[i] = (lo > 165 && Math.max(r,g,b) - lo < 45) ? 1 : 0;
+  }
+  // 白いかたまりを大きい順に試し、四角でA4などの縦横比に合うものを紙とする
+  // （明るい色の布のほうが紙より大きく写ることがあるので、いちばん大きいだけでは決めない）
+  const lab = new Int32Array(N), st = new Int32Array(N), comps = [];
+  let nid = 0;
+  for (let i=0;i<N;i++){
+    if (!m[i] || lab[i]) continue;
+    nid++; let sp = 0, a = 0, edge = false; st[sp++] = i; lab[i] = nid;
+    while (sp){
+      const j = st[--sp], x = j % w; a++;
+      if (x===0 || x===w-1 || j<w || j>=N-w) edge = true;
+      for (const q of [x>0?j-1:-1, x<w-1?j+1:-1, j-w, j+w]){
+        if (q<0 || q>=N) continue;
+        if (m[q] && !lab[q]){ lab[q] = nid; st[sp++] = q; }
+      }
+    }
+    if (a >= N*0.01 && !edge) comps.push({ id:nid, a });
+  }
+  comps.sort((p,q)=> q.a - p.a);
+  const ra = +phEl("pi-ra").value || 210, rb = +phEl("pi-rb").value || 297;
+  const want = Math.max(ra, rb)/Math.min(ra, rb);
+  for (const c of comps.slice(0, 6)){
+    const got = phCornersOf(lab, c.id, c.a, w, h);
+    if (!got) continue;
+    const s0 = Math.hypot(got[1].x-got[0].x, got[1].y-got[0].y) + Math.hypot(got[3].x-got[2].x, got[3].y-got[2].y);
+    const s1 = Math.hypot(got[2].x-got[1].x, got[2].y-got[1].y) + Math.hypot(got[0].x-got[3].x, got[0].y-got[3].y);
+    const ratio = Math.max(s0, s1)/Math.min(s0, s1);
+    if (Math.abs(ratio/want - 1) < 0.25) return got;
+  }
+  return null;
+}
+// 1つの白いかたまりの四隅を求める（四角でなければ null）
+function phCornersOf(lab, bestId, bestA, w, h){
+  const N = w*h;
+  // 紙に書かれた文字や影は白く写らず、かたまりに穴があく。外から届かない所は紙の内側として埋めて数える
+  const outside = new Uint8Array(N), st = new Int32Array(N);
+  let sp = 0;
+  for (let x=0;x<w;x++){ for (const i of [x, (h-1)*w+x]) if (lab[i] !== bestId && !outside[i]){ outside[i] = 1; st[sp++] = i; } }
+  for (let y=0;y<h;y++){ for (const i of [y*w, y*w+w-1]) if (lab[i] !== bestId && !outside[i]){ outside[i] = 1; st[sp++] = i; } }
+  while (sp){
+    const j = st[--sp], x = j % w;
+    for (const q of [x>0?j-1:-1, x<w-1?j+1:-1, j-w, j+w]){
+      if (q < 0 || q >= N || outside[q] || lab[q] === bestId) continue;
+      outside[q] = 1; st[sp++] = q;
+    }
+  }
+  let filled = 0; for (let i=0;i<N;i++) if (!outside[i]) filled++;
+  bestA = filled;
+  // 外側に面したふちの画素を集め、ななめ4方向でいちばん外側の点＝おおよその四隅
+  const bd = []; let best = [null,null,null,null], sc = [-1e18,-1e18,-1e18,-1e18];
+  for (let i=0;i<N;i++){
+    if (lab[i] !== bestId) continue;
+    const x = i % w, y = (i / w)|0;
+    const edge = x===0 || x===w-1 || y===0 || y===h-1 || outside[i-1] || outside[i+1] || outside[i-w] || outside[i+w];
+    if (!edge) continue;
+    const p = { x:x+.5, y:y+.5 }; bd.push(p);
+    const s = [-p.x-p.y, p.x-p.y, p.x+p.y, -p.x+p.y];
+    for (let k=0;k<4;k++) if (s[k] > sc[k]){ sc[k] = s[k]; best[k] = p; }
+  }
+  // 四角の面積がかたまりとだいたい同じでなければ、紙ではない（ちぎれた形など）
+  const quadA = Math.abs(ringArea(best));
+  if (!(quadA > bestA*0.85 && quadA < bestA*1.15)) return null;
+  // 各辺のふちの点に直線を当てはめ、となりの直線との交点を四隅にする（1画素より細かく合う）
+  const cx = best.reduce((s,p)=>s+p.x,0)/4, cy = best.reduce((s,p)=>s+p.y,0)/4;
+  const lines = [];
+  for (let k=0;k<4;k++){
+    const A = best[k], Bq = best[(k+1)%4], ex = Bq.x-A.x, ey = Bq.y-A.y, L = Math.hypot(ex,ey);
+    if (L < 20) return null;
+    const ux = ex/L, uy = ey/L, pts = [];
+    for (const p of bd){
+      const t = ((p.x-A.x)*ux + (p.y-A.y)*uy)/L, dn = Math.abs(-(p.x-A.x)*uy + (p.y-A.y)*ux);
+      if (t > 0.12 && t < 0.88 && dn < 6) pts.push(p);
+    }
+    if (pts.length < 10) return null;
+    let mx = 0, my = 0; for (const p of pts){ mx += p.x; my += p.y; } mx /= pts.length; my /= pts.length;
+    let sxx = 0, sxy = 0, syy = 0;
+    for (const p of pts){ const dx = p.x-mx, dy = p.y-my; sxx += dx*dx; sxy += dx*dy; syy += dy*dy; }
+    const th = 0.5*Math.atan2(2*sxy, sxx-syy), lx = Math.cos(th), ly = Math.sin(th);
+    // ふちの画素の中心は本当のふちより半画素内側なので、紙の外側へ半画素ずらす
+    let nx = -ly, ny = lx; if ((mx-cx)*nx + (my-cy)*ny < 0){ nx = -nx; ny = -ny; }
+    lines.push({ x: mx + nx*.5, y: my + ny*.5, ux: lx, uy: ly });
+  }
+  const out = [];
+  for (let k=0;k<4;k++){
+    const a = lines[(k+3)%4], b = lines[k], den = a.ux*b.uy - a.uy*b.ux;
+    if (Math.abs(den) < 0.2) return null;
+    const t = ((b.x-a.x)*b.uy - (b.y-a.y)*b.ux) / den;
+    const X = { x: a.x + a.ux*t, y: a.y + a.uy*t };
+    if (Math.hypot(X.x-best[k].x, X.y-best[k].y) > 15) return null;
+    out.push(X);
+  }
+  return out;
+}
+// 「型紙の色を教える」：タップした所の色を型紙の色として覚え、
+// 各画素を「教わった型紙の色」と「背景の代表色」のどちらに近いかで分け直す。
+// 木目の床に灰色の布のような、明るさだけでは分けにくい組み合わせに効く。
+function phTeachAt(X, Y){
+  const wp = PHOTO.warp, { w, h, ppm, fb } = wp;
+  const cx = Math.round((X-wp.ox)*ppm - .5), cy = Math.round((Y-wp.oy)*ppm - .5), R = Math.max(2, Math.round(4*ppm));
+  let a = 0, b = 0, c = 0, n = 0;
+  for (let y=cy-R;y<=cy+R;y++) for (let x=cx-R;x<=cx+R;x++){
+    if (x<0 || y<0 || x>=w || y>=h || (x-cx)**2+(y-cy)**2 > R*R) continue;
+    const i = y*w+x; if (!wp.valid[i]) continue;
+    a += fb[i*3]; b += fb[i*3+1]; c += fb[i*3+2]; n++;
+  }
+  if (!n) return false;
+  const tapCol = [a/n, b/n, c/n];
+  wp.taps = (wp.taps || []).concat([tapCol]);
+  wp.fgs = wp.taps.slice();
+  phScore(wp);
+  // 布は光の当たり方で明るい所・暗い所がある。タップした1色だけだと、明るい所が背景扱いになって
+  // ふちがギザギザになるので、いま型紙と判定された所の「内側」の色をもう一度集めて覚え直す（2回）
+  const er = Math.max(2, Math.round(4*ppm));
+  for (let it=0; it<2; it++){
+    let mk = new Uint8Array(w*h);
+    for (let i=0;i<w*h;i++) mk[i] = wp.valid[i] && wp.dist[i] > 128 ? 1 : 0;
+    mk = phMorph(mk, w, h, er, false);
+    const samp = [];
+    for (let i=0;i<w*h;i+=3) if (mk[i]) samp.push([fb[i*3], fb[i*3+1], fb[i*3+2]]);
+    if (samp.length < 50) break;
+    wp.fgs = wp.taps.concat(phKMeans(samp, 3));
+    phScore(wp);
+  }
+  wp.otsu = 128;
+  return true;
+}
+// 各画素が「型紙の色」「背景の色」のどちらに近いか。128＝同じくらい、大きいほど型紙寄り
+function phScore(wp){
+  const { w, h, fb } = wp;
+  for (let i=0;i<w*h;i++){
+    if (!wp.valid[i]) continue;
+    const o = i*3; let df = Infinity, dbg = Infinity;
+    for (const q of wp.fgs) df = Math.min(df, Math.hypot(fb[o]-q[0], fb[o+1]-q[1], fb[o+2]-q[2]));
+    for (const q of wp.bgs) dbg = Math.min(dbg, Math.hypot(fb[o]-q[0], fb[o+1]-q[1], fb[o+2]-q[2]));
+    wp.dist[i] = Math.min(255, Math.round(256*dbg/(dbg+df+1e-6)));
+  }
+}
+function phTeachUI(){
+  const b = phEl("pi-teach"), wp = PHOTO.warp;
+  b.classList.toggle("on", !!PHOTO.teach);
+  b.textContent = PHOTO.teach ? "🎯 型紙をタップしてください…" : "🎯 型紙の色を教える";
+  phEl("pi-teach-reset").style.display = (wp && wp.fgs && wp.fgs.length) ? "" : "none";
+}
+// --- 切り抜きと輪郭 ---
+// 正方形の窓で太らせる(dilate)／やせさせる(erode)。小さなゴミや欠けを消すのに使う。
+function phMorph(m, w, h, r, dilate){
+  const t = new Uint8Array(w*h), o = new Uint8Array(w*h), full = 2*r+1;
+  const P = new Int32Array(Math.max(w,h)+1);
+  for (let y=0;y<h;y++){
+    const row = y*w;
+    for (let x=0;x<w;x++) P[x+1] = P[x] + m[row+x];
+    for (let x=0;x<w;x++){
+      const s = P[Math.min(w, x+r+1)] - P[Math.max(0, x-r)];
+      t[row+x] = dilate ? (s>0 ? 1:0) : (s===full ? 1:0);
+    }
+  }
+  for (let x=0;x<w;x++){
+    for (let y=0;y<h;y++) P[y+1] = P[y] + t[y*w+x];
+    for (let y=0;y<h;y++){
+      const s = P[Math.min(h, y+r+1)] - P[Math.max(0, y-r)];
+      o[y*w+x] = dilate ? (s>0 ? 1:0) : (s===full ? 1:0);
+    }
+  }
+  return o;
+}
+// ひとかたまりの外周を、時計回りに1ピクセルずつなぞる（ムーア近傍の追跡）
+function phTrace(lab, w, h, id, sx, sy){
+  const DX = [1,1,0,-1,-1,-1,0,1], DY = [0,1,1,1,0,-1,-1,-1];   // 東から時計回り（画面座標）
+  const inn = (x,y)=> x>=0 && y>=0 && x<w && y<h && lab[y*w+x]===id;
+  const pts = [{x:sx, y:sy}];
+  let x = sx, y = sy, start = 4, first = -1;
+  const lim = 8*(w+h)*20;
+  for (let it=0; it<lim; it++){
+    let d = -1;
+    for (let k=0;k<8;k++){ const e = (start+k)%8; if (inn(x+DX[e], y+DY[e])){ d = e; break; } }
+    if (d < 0) break;
+    if (it > 0 && x===sx && y===sy && d===first){ pts.pop(); break; }
+    if (first < 0) first = d;
+    x += DX[d]; y += DY[d];
+    start = (d%2===0) ? (d+7)%8 : (d+6)%8;
+    pts.push({x, y});
+  }
+  return pts;
+}
+function phInRing(r, x, y){
+  let inside = false;
+  for (let i=0, j=r.length-1; i<r.length; j=i++){
+    const a = r[i], b = r[j];
+    if ((a.y > y) !== (b.y > y) && x < (b.x-a.x)*(y-a.y)/(b.y-a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+// ピクセルの階段をならして mm に直し、等間隔に打ち直す
+function phRingMM(px, wp){
+  const n = px.length, R = 4, sig = 1.6, wt = [];
+  let ws = 0; for (let k=-R;k<=R;k++){ const v = Math.exp(-k*k/(2*sig*sig)); wt.push(v); ws += v; }
+  const sm = [];
+  for (let i=0;i<n;i++){
+    let x = 0, y = 0;
+    for (let k=-R;k<=R;k++){ const p = px[((i+k)%n+n)%n], v = wt[k+R]; x += p.x*v; y += p.y*v; }
+    sm.push({ x: wp.ox + (x/ws + .5)/wp.ppm, y: wp.oy + (y/ws + .5)/wp.ppm });
+  }
+  // 等間隔(約0.8mm)に打ち直す
+  const cum = [0];
+  for (let i=0;i<n;i++){ const a = sm[i], b = sm[(i+1)%n]; cum.push(cum[i] + Math.hypot(b.x-a.x, b.y-a.y)); }
+  const Ltot = cum[n], m = Math.max(12, Math.round(Ltot/0.8)), st = Ltot/m, out = [];
+  let j = 0;
+  for (let k=0;k<m;k++){
+    const t = k*st; while (j < n-1 && cum[j+1] < t) j++;
+    const a = sm[j], b = sm[(j+1)%n], f = (t-cum[j]) / ((cum[j+1]-cum[j]) || 1);
+    out.push({ x: a.x + (b.x-a.x)*f, y: a.y + (b.y-a.y)*f });
+  }
+  // なぞった線はピクセルの中心＝本当のふちより半ピクセル内側なので、そのぶん外へ出す
+  const off = 0.5/wp.ppm, res = [];
+  for (let i=0;i<m;i++){
+    const a = out[(i-1+m)%m], b = out[(i+1)%m], tx = b.x-a.x, ty = b.y-a.y, l = Math.hypot(tx,ty) || 1;
+    res.push({ x: out[i].x + ty/l*off, y: out[i].y - tx/l*off });
+  }
+  return res;
+}
+// ── 毛羽を拾わずに、できるだけ少ない点で曲線を当てはめる ──
+// 写真のふちは布の毛羽で細かく揺れる。「どこも許容以内」で当てはめると、毛羽1本ごとに点が増える。
+// そこで ①少し強めにならして毛羽を消し ②点を置ける場所の候補(6mmおき)の中から
+// 「平均のずれ0.7mm・最大2.5mm（ふちの揺れが大きければその分広げる）以内に収まる、いちばん少ない本数」を総当たり(動的計画法)で選ぶ。
+// つなぎ目の向きは、ならした線の向きにそろえるので、点の所で折れずになめらかにつながる。
+// t1: 始点から曲線へ向かう向き、t2: 終点から曲線へ戻る向き（null なら形から決める）
+function phFitDP(raw, t1, t2){
+  const n = raw.length;
+  if (n < 2) return [];
+  let per = 0; for (let i=1;i<n;i++) per += Math.hypot(raw[i].x-raw[i-1].x, raw[i].y-raw[i-1].y);
+  const step = per/(n-1) || 1;
+  if (n < 4 || per < 3) return [[raw[0], null, null, raw[n-1]]];
+  // ふちの揺れ（毛羽）の大きさを測る：6mmでならした線からのずれの平均
+  const gs = (arr, sgm)=>{
+    const Rr = Math.ceil(sgm*2.5), out = [];
+    for (let i=0;i<n;i++){
+      if (i === 0 || i === n-1){ out.push({ x:arr[i].x, y:arr[i].y }); continue; }
+      let x = 0, y = 0, ws = 0;
+      for (let k=-Rr;k<=Rr;k++){
+        const j = Math.max(0, Math.min(n-1, i+k)), v = Math.exp(-k*k/(2*sgm*sgm));
+        x += arr[j].x*v; y += arr[j].y*v; ws += v;
+      }
+      out.push({ x:x/ws, y:y/ws });
+    }
+    return out;
+  };
+  const s6 = gs(raw, Math.max(1, 6/step));
+  let nss = 0, nc = 0;
+  for (let i=Math.floor(n*0.1); i<Math.ceil(n*0.9); i++){ nss += (raw[i].x-s6[i].x)**2 + (raw[i].y-s6[i].y)**2; nc++; }
+  const noise = nc ? Math.sqrt(nss/nc) : 0;
+  // 揺れより細かい凸凹は追わない：揺れが大きいふちほど、ならしを強く・許容を広くする
+  const tolR = Math.max(0.7, 1.3*noise), tolM = Math.max(2.5, 4.5*noise);
+  // σ≒2.5mm（揺れが大きければ最大4mm）でならす（両端の点はそのまま）。半径2cmの曲線でも縮みは0.2mm以下
+  const sg = Math.max(0.8, Math.min(4, Math.max(2.5, 5*noise))/step), R = Math.ceil(sg*2.5), pts = [];
+  for (let i=0;i<n;i++){
+    if (i === 0 || i === n-1){ pts.push({ x:raw[i].x, y:raw[i].y }); continue; }
+    let x = 0, y = 0, ws = 0;
+    for (let k=-R;k<=R;k++){
+      const j = Math.max(0, Math.min(n-1, i+k)), v = Math.exp(-k*k/(2*sg*sg));
+      x += raw[j].x*v; y += raw[j].y*v; ws += v;
+    }
+    pts.push({ x:x/ws, y:y/ws });
+  }
+  const h = Math.max(1, Math.round(3/step)), e4 = Math.max(1, Math.round(4/step));
+  const tan = (i)=> vnorm(vsub(pts[Math.min(n-1, i+h)], pts[Math.max(0, i-h)]));
+  const T0 = t1 || vnorm(vsub(pts[Math.min(n-1, e4)], pts[0]));
+  const TN = t2 || vnorm(vsub(pts[Math.max(0, n-1-e4)], pts[n-1]));
+  // 点を置ける場所の候補
+  const cs = Math.max(2, Math.round(6/step)), C = [0];
+  for (let i=cs; i < n-1-cs/2; i+=cs) C.push(i);
+  C.push(n-1);
+  const m = C.length;
+  const fwd = C.map((ci,k)=> k === 0 ? T0 : k === m-1 ? vmul(TN, -1) : tan(ci));
+  const fit = (i0, i1, ta, tb)=>{
+    const st = Math.max(1, Math.floor((i1-i0)/60)), sub = [];
+    for (let i=i0; i<i1; i+=st) sub.push(pts[i]);
+    sub.push(pts[i1]);
+    const A = pts[i0], B = pts[i1];
+    if (sub.length < 4){
+      const d = Math.hypot(B.x-A.x, B.y-A.y)/3;
+      return { bez:[A, vadd(A, vmul(ta,d)), vadd(B, vmul(tb,d)), B], rms:0, max:0 };
+    }
+    let u = chordParams(sub), bez = fitOne(sub, u, ta, tb);
+    for (let k=0;k<3;k++){ u = reparam(sub, u, bez); bez = fitOne(sub, u, ta, tb); }
+    u = reparam(sub, u, bez);
+    let ss = 0, mx = 0;
+    for (let k=0;k<sub.length;k++){ const p = bezPt(bez, u[k]), d = Math.hypot(p.x-sub[k].x, p.y-sub[k].y); ss += d*d; if (d > mx) mx = d; }
+    return { bez, rms:Math.sqrt(ss/sub.length), max:mx };
+  };
+  const best = new Array(m).fill(Infinity), cost = new Array(m).fill(Infinity), from = new Array(m).fill(-1), seg = new Array(m);
+  best[0] = 0; cost[0] = 0;
+  for (let a=0; a<m-1; a++){
+    if (!isFinite(best[a])) continue;
+    let bad = 0;
+    for (let b=a+1; b<m; b++){
+      const r = fit(C[a], C[b], fwd[a], vmul(fwd[b], -1));
+      const ok = b === a+1 || (r.rms <= tolR && r.max <= tolM);
+      if (!ok){ if (++bad >= 4) break; continue; }
+      bad = 0;
+      const nb = best[a]+1, nc = cost[a] + r.rms*r.rms*(C[b]-C[a]);
+      if (nb < best[b] || (nb === best[b] && nc < cost[b])){ best[b] = nb; cost[b] = nc; from[b] = a; seg[b] = r.bez; }
+    }
+  }
+  const chain = [m-1];
+  for (let b=m-1; b>0; b=from[b]){ if (from[b] < 0) return fitSpan(raw, T0, TN, 1.2, 0); chain.push(from[b]); }
+  chain.reverse();
+  const segs = chain.slice(1).map((b, k)=> seg[b]);
+  // 1cmに満たない短い曲線は、となりとまとめて当てはめ直す（少しだけ許容をゆるめる）
+  const blen = (bz)=> Math.hypot(bz[3].x-bz[0].x, bz[3].y-bz[0].y);
+  for (let k=0; k<segs.length && segs.length > 1; ){
+    if (blen(segs[k]) >= 10){ k++; continue; }
+    const tryMerge = (j)=>{                          // segs[j] と segs[j+1] をまとめる
+      if (j < 0 || j+1 >= segs.length) return null;
+      const a = chain[j], c = chain[j+2];
+      const r = fit(C[a], C[c], fwd[a], vmul(fwd[c], -1));
+      return (r.rms <= tolR*1.25 && r.max <= tolM*1.25) ? r : null;
+    };
+    const rl = tryMerge(k-1), rr = tryMerge(k);
+    const pick = rl && (!rr || rl.rms <= rr.rms) ? k-1 : rr ? k : -1;
+    if (pick < 0){ k++; continue; }
+    segs.splice(pick, 2, (pick === k-1 ? rl : rr).bez);
+    chain.splice(pick+1, 1);
+  }
+  return segs;
+}
+// 点列の両端を A・B へ動かす。端だけ動かすと線が急に折れて短い曲線がはさまるので、
+// 端から15mmかけて少しずつ動かす量を減らし、なめらかに元の線へつなぐ
+function phBlendEnds(seg, A, B){
+  const n = seg.length;
+  if (n < 2) return seg;
+  const dA = { x:A.x-seg[0].x, y:A.y-seg[0].y }, dB = { x:B.x-seg[n-1].x, y:B.y-seg[n-1].y };
+  const s = [0]; for (let i=1;i<n;i++) s.push(s[i-1] + Math.hypot(seg[i].x-seg[i-1].x, seg[i].y-seg[i-1].y));
+  const L = s[n-1], W = Math.min(15, L/2) || 1;
+  for (let i=0;i<n;i++){
+    const wa = Math.max(0, 1 - s[i]/W), wb = Math.max(0, 1 - (L-s[i])/W);
+    const fa = wa*wa*(3-2*wa), fb = wb*wb*(3-2*wb);
+    seg[i] = { x: seg[i].x + dA.x*fa + dB.x*fb, y: seg[i].y + dA.y*fa + dB.y*fb };
+  }
+  seg[0] = { x:A.x, y:A.y }; seg[n-1] = { x:B.x, y:B.y };
+  return seg;
+}
+function phPreferLA(la, dp){
+  if (!la) return false;
+  if (!dp) return true;
+  return !(dp.length <= la.length-2 || dp.length < la.length*0.75);
+}
+// 角の無い、ひと回りの形（直線も真円でもない）。いちばんまっすぐな所を切れ目にして当てはめる
+function phFitDPClosed(ring){
+  const n = ring.length;
+  if (n < 8) return null;
+  let per = 0; for (let i=0;i<n;i++){ const a = ring[i], b = ring[(i+1)%n]; per += Math.hypot(b.x-a.x, b.y-a.y); }
+  const h = Math.max(2, Math.round(6/(per/n)));
+  let at = 0, bestA = Infinity;
+  for (let i=0;i<n;i++){
+    const a = ring[(i-h+n)%n], b = ring[i], c = ring[(i+h)%n];
+    const t = Math.abs(Math.atan2((b.x-a.x)*(c.y-b.y) - (b.y-a.y)*(c.x-b.x), (b.x-a.x)*(c.x-b.x) + (b.y-a.y)*(c.y-b.y)));
+    if (t < bestA){ bestA = t; at = i; }
+  }
+  const pts = [];
+  for (let k=0;k<=n;k++) pts.push(ring[(at+k)%n]);
+  const T = vnorm(vsub(ring[(at+h)%n], ring[(at-h+n)%n]));
+  return phFitDP(pts, T, vmul(T, -1));
+}
+// ── 直線＋円弧（角丸）で当てはめる ──
+// 写真のふちは毛羽や影で揺れるので、曲線を細かく当てはめると角丸の四角でも点だらけになり形も崩れる。
+// 型紙の丸い角はたいてい「2本の直線に接する円弧」なので、まず直線を見つけ、
+// その間を両方の直線に接する円で当てはめる。円で合わない所だけ普通の曲線に戻す。
+// 返り値は3次ベジェ [P0, c1, c2, P3] の並び（直線は c1,c2 が null）。直線が1本も無ければ null。
+function phLineArc(pts, closed, tol){
+  const n = pts.length;
+  if (n < 12) return null;
+  let per = 0; for (let i=0;i<n-1;i++) per += Math.hypot(pts[i+1].x-pts[i].x, pts[i+1].y-pts[i].y);
+  const step = per/(n-1) || 1;
+  const k = Math.max(4, Math.round(20/step));          // 前後20mmの窓で「まっすぐか」を見る（半径100mmほどの角丸まで見分ける）
+  if (n < 2*k+4) return null;
+  const P = closed ? (i)=>pts[((i%n)+n)%n] : (i)=>pts[Math.max(0, Math.min(n-1, i))];
+  const fitList = (list, A, B)=>{                       // 点の集まりに直線を当てはめる（向きは A→B）
+    const c = list.length; let mx = 0, my = 0;
+    for (const q of list){ mx += q.x; my += q.y; } mx /= c; my /= c;
+    let sxx = 0, sxy = 0, syy = 0;
+    for (const q of list){ const dx = q.x-mx, dy = q.y-my; sxx += dx*dx; sxy += dx*dy; syy += dy*dy; }
+    const th = 0.5*Math.atan2(2*sxy, sxx-syy); let ux = Math.cos(th), uy = Math.sin(th);
+    if ((B.x-A.x)*ux + (B.y-A.y)*uy < 0){ ux = -ux; uy = -uy; }
+    let ss = 0, mxd = 0, at = 0;
+    list.forEach((q,i)=>{ const d = Math.abs(-(q.x-mx)*uy + (q.y-my)*ux); ss += d*d; if (d > mxd){ mxd = d; at = i; } });
+    return { x:mx, y:my, ux, uy, rms:Math.sqrt(ss/c), max:mxd, at, len:Math.hypot(B.x-A.x, B.y-A.y) };
+  };
+  const lineFit = (a,b)=>{ const l = []; for (let i=a;i<=b;i++) l.push(P(i)); const f = fitList(l, P(a), P(b)); f.at += a; return f; };
+  // 1) 窓ごとに「まっすぐ」の印
+  const flag = new Uint8Array(n);
+  for (let i=0;i<n;i++){
+    if (!closed && (i < k || i > n-1-k)) continue;
+    flag[i] = lineFit(i-k, i+k).max < 1.0 ? 1 : 0;   // 布のふちは0.5mmほど波打つ
+  }
+  // 2) 印の続く所を直線の候補にし、まっすぐでなければ一番ずれた所で分ける
+  let z = 0;
+  if (closed){ z = -1; for (let i=0;i<n;i++) if (!flag[i]){ z = i; break; } if (z < 0) return null; }
+  const lo = closed ? z+1 : 0, hi = closed ? z+n-1 : n-1;
+  let runs = [];
+  // 長い辺は布のたるみで少し波打つので、許容を長さに合わせて広げる
+  const okLine = (f)=> f.rms < Math.max(0.7, 0.0015*f.len) && f.max < Math.max(2.5, 0.004*f.len);
+  // ゆるい曲線の一部は、短く切るとほぼまっすぐに見える。放物線を当ててみて、
+  // はっきり弓なり（半径1.5m未満の曲がり）なら直線にしない。布のたるみ程度の弓なりは直線のまま
+  const bowed = (a,b,f)=>{
+    let s0=0,s1=0,s2=0,s3=0,s4=0,r0=0,r1=0,r2=0, tmin=Infinity, tmax=-Infinity;
+    for (let i=a;i<=b;i++){
+      const q = P(i), t = (q.x-f.x)*f.ux + (q.y-f.y)*f.uy, d = -(q.x-f.x)*f.uy + (q.y-f.y)*f.ux;
+      const t2 = t*t; s0++; s1+=t; s2+=t2; s3+=t2*t; s4+=t2*t2; r0+=d; r1+=d*t; r2+=d*t2;
+      if (t < tmin) tmin = t; if (t > tmax) tmax = t;
+    }
+    const M = [[s0,s1,s2,r0],[s1,s2,s3,r1],[s2,s3,s4,r2]];
+    for (let c=0;c<3;c++){
+      let pv = c; for (let r=c+1;r<3;r++) if (Math.abs(M[r][c]) > Math.abs(M[pv][c])) pv = r;
+      [M[c], M[pv]] = [M[pv], M[c]];
+      if (Math.abs(M[c][c]) < 1e-12) return false;
+      for (let r=0;r<3;r++){ if (r===c) continue; const k2 = M[r][c]/M[c][c]; for (let q=c;q<4;q++) M[r][q] -= k2*M[c][q]; }
+    }
+    const c2 = M[2][3]/M[2][2], half = (tmax-tmin)/2, sag = Math.abs(c2)*half*half;
+    return sag > Math.max(0.5, f.len*f.len/12000);
+  };
+  const accept = (a,b)=>{
+    if (b-a < 6) return;
+    const f = lineFit(a,b);
+    if (f.len < 40) return;
+    if (okLine(f) && !bowed(a, b, f)){
+      // 端が直線から1mm以上はなれていたら（角の丸みの入り口・布のたれ）、そこは直線から外す
+      const off = (i)=> Math.abs(-(P(i).x-f.x)*f.uy + (P(i).y-f.y)*f.ux);
+      let a2 = a, b2 = b;
+      while (b2-a2 > 6 && off(a2) > 1.0) a2++;
+      while (b2-a2 > 6 && off(b2) > 1.0) b2--;
+      runs.push({ a:a2, b:b2, L:f }); return;
+    }
+    const m = Math.max(a+1, Math.min(b-1, f.at));
+    accept(a, m); accept(m, b);
+  };
+  for (let i=lo; i<=hi; ){
+    if (!flag[((i%n)+n)%n]){ i++; continue; }
+    let j = i; while (j+1 <= hi && flag[(((j+1)%n)+n)%n]) j++;
+    const prevEnd = runs.length ? runs[runs.length-1].b : lo;
+    accept(Math.max(i-k, prevEnd, lo), Math.min(j+k, hi));
+    i = j+1;
+  }
+  if (!runs.length) return null;
+  // ほぼ同じ向きでとなり合う直線は、1本にまとめても直線と言えるならまとめる
+  for (let merged = true; merged && runs.length > 1; ){
+    merged = false;
+    const R = runs.length;
+    for (let j=0; j<(closed ? R : R-1); j++){
+      const r1 = runs[j], r2 = runs[(j+1)%R], wrap = j === R-1;
+      if (wrap && R < 3) continue;
+      if (r1.L.ux*r2.L.ux + r1.L.uy*r2.L.uy < Math.cos(10*Math.PI/180)) continue;
+      const b = r2.b + (wrap ? n : 0), f = lineFit(r1.a, b);
+      if (!okLine(f) || bowed(r1.a, b, f)) continue;
+      if (wrap){ runs[j] = { a:r1.a, b, L:f }; runs.shift(); }
+      else runs.splice(j, 2, { a:r1.a, b, L:f });
+      merged = true; break;
+    }
+  }
+  const sgn = (v)=> v > 0 ? 1 : v < 0 ? -1 : 0;
+  const proj = (L,q)=>{ const t = (q.x-L.x)*L.ux + (q.y-L.y)*L.uy; return { x:L.x+L.ux*t, y:L.y+L.uy*t }; };
+  // 3) 直線どうしの間を当てはめる
+  const fitGap = (r1, r2, off)=>{
+    const L1 = r1.L, L2 = r2.L, b1 = r1.b, a2 = r2.a+off;
+    const cr = L1.ux*L2.uy - L1.uy*L2.ux, phi = Math.atan2(cr, L1.ux*L2.ux + L1.uy*L2.uy), ap = Math.abs(phi);
+    const fallback = ()=>{
+      const E = proj(L1, P(b1)), S = proj(L2, P(a2));
+      const seg = []; for (let i=b1;i<=a2;i++) seg.push(P(i)); phBlendEnds(seg, E, S);
+      if (Math.hypot(S.x-E.x, S.y-E.y) < 1e-6) return { E, S, cubics:[] };
+      if (seg.length < 4) return { E, S, cubics:[[E, null, null, S]] };
+      return { E, S, cubics: phFitDP(seg, { x:L1.ux, y:L1.uy }, { x:-L2.ux, y:-L2.uy }) };
+    };
+    if (ap < 3*Math.PI/180 || ap > 170*Math.PI/180) return fallback();
+    const tX = ((L2.x-L1.x)*L2.uy - (L2.y-L1.y)*L2.ux)/cr;
+    const X = { x: L1.x+L1.ux*tX, y: L1.y+L1.uy*tX };
+    const m1 = Math.round((r1.a+r1.b)/2), m2 = Math.round((r2.a+r2.b)/2)+off;
+    const avail = Math.min((X.x-P(m1).x)*L1.ux + (X.y-P(m1).y)*L1.uy, (P(m2).x-X.x)*L2.ux + (P(m2).y-X.y)*L2.uy);
+    const tn = Math.tan(ap/2), rmax = avail*0.95/tn;
+    if (!(rmax > 0.3)) return fallback();
+    const wl = Math.hypot(L2.ux-L1.ux, L2.uy-L1.uy), wx = (L2.ux-L1.ux)/wl, wy = (L2.uy-L1.uy)/wl, dc = 1/Math.cos(ap/2), s = sgn(phi);
+    const qs = []; for (let i=m1; i<=m2; i++) qs.push({ q:P(i), gap: i >= b1-k && i <= a2+k });
+    const model = (r)=>{
+      const t = r*tn, T1 = { x:X.x-L1.ux*t, y:X.y-L1.uy*t }, T2 = { x:X.x+L2.ux*t, y:X.y+L2.uy*t };
+      const C = { x:X.x+wx*r*dc, y:X.y+wy*r*dc };
+      return { t, T1, T2, C };
+    };
+    const dist = (M, r, q)=>{
+      const dx = q.x-X.x, dy = q.y-X.y;
+      const s1 = dx*L1.ux + dy*L1.uy, d1 = s1 <= -M.t ? Math.abs(L1.ux*dy - L1.uy*dx) : Math.hypot(q.x-M.T1.x, q.y-M.T1.y);
+      const s2 = dx*L2.ux + dy*L2.uy, d2 = s2 >= M.t ? Math.abs(L2.ux*dy - L2.uy*dx) : Math.hypot(q.x-M.T2.x, q.y-M.T2.y);
+      let d = Math.min(d1, d2);
+      const vx = q.x-M.C.x, vy = q.y-M.C.y;
+      const c1 = (M.T1.x-M.C.x)*vy - (M.T1.y-M.C.y)*vx, c2 = vx*(M.T2.y-M.C.y) - vy*(M.T2.x-M.C.x);
+      if (sgn(c1) !== -s && sgn(c2) !== -s) d = Math.min(d, Math.abs(Math.hypot(vx,vy) - r));
+      return d;
+    };
+    const cost = (r)=>{ const M = model(r); let c = 0; for (let i=0;i<qs.length;i+=2){ const d = dist(M, r, qs[i].q); c += d*d; } return c; };
+    // 半径を探す（対数で荒く→黄金分割で詰める）
+    const lr0 = Math.log(0.3), lr1 = Math.log(rmax), NS = 40;
+    let bi = 0, bc = Infinity;
+    for (let i=0;i<=NS;i++){ const c = cost(Math.exp(lr0 + (lr1-lr0)*i/NS)); if (c < bc){ bc = c; bi = i; } }
+    let ga = lr0 + (lr1-lr0)*Math.max(0, bi-1)/NS, gb = lr0 + (lr1-lr0)*Math.min(NS, bi+1)/NS;
+    const gr = (Math.sqrt(5)-1)/2;
+    let x1 = gb - gr*(gb-ga), x2 = ga + gr*(gb-ga), f1 = cost(Math.exp(x1)), f2 = cost(Math.exp(x2));
+    for (let it=0; it<30; it++){
+      if (f1 < f2){ gb = x2; x2 = x1; f2 = f1; x1 = gb - gr*(gb-ga); f1 = cost(Math.exp(x1)); }
+      else        { ga = x1; x1 = x2; f1 = f2; x2 = ga + gr*(gb-ga); f2 = cost(Math.exp(x2)); }
+    }
+    const r = Math.exp((ga+gb)/2), M = model(r);
+    let ss = 0, cnt = 0, mx = 0;
+    for (const o of qs){ if (!o.gap) continue; const d = dist(M, r, o.q); ss += d*d; cnt++; if (d > mx) mx = d; }
+    const rms = cnt ? Math.sqrt(ss/cnt) : 0;
+    if (!(rms < 0.8 && mx < Math.max(2.5, 0.03*r))) return fallback();
+    if (r < 1.5) return { E:X, S:X, cubics:[], r:0 };             // ほぼとがった角
+    // 円弧を3次ベジェに（95°を超えたら2本に分ける）
+    const nseg = ap > 95*Math.PI/180 ? 2 : 1, be = ap/nseg, h = 4/3*Math.tan(be/4)*r, cubics = [];
+    const rot = (v, a)=>({ x: v.x*Math.cos(a) - v.y*Math.sin(a), y: v.x*Math.sin(a) + v.y*Math.cos(a) });
+    let A = M.T1, ta = { x:L1.ux, y:L1.uy };
+    for (let q=1; q<=nseg; q++){
+      const v = rot({ x:M.T1.x-M.C.x, y:M.T1.y-M.C.y }, s*be*q);
+      const B = q === nseg ? M.T2 : { x:M.C.x+v.x, y:M.C.y+v.y }, tb = rot({ x:L1.ux, y:L1.uy }, s*be*q);
+      cubics.push([A, { x:A.x+ta.x*h, y:A.y+ta.y*h }, { x:B.x-tb.x*h, y:B.y-tb.y*h }, B]);
+      A = B; ta = tb;
+    }
+    return { E:M.T1, S:M.T2, cubics, r };
+  };
+  let refit = false;
+  for (let iter=0; iter<40; iter++){
+    if (!runs.length) return null;
+    const R = runs.length, gaps = [];
+    for (let j=0;j<R;j++){
+      if (!closed && j === R-1) break;
+      gaps.push(fitGap(runs[j], runs[(j+1)%R], closed && j === R-1 ? n : 0));
+    }
+    // 各直線の始点・終点
+    const SE = runs.map((rn, j)=>{
+      let S, E;
+      if (closed || j > 0) S = gaps[(j-1+R)%R].S;
+      else S = rn.a <= k+1 ? { x:pts[0].x, y:pts[0].y } : proj(rn.L, P(rn.a));
+      if (closed || j < R-1) E = gaps[j].E;
+      else E = rn.b >= n-2-k ? { x:pts[n-1].x, y:pts[n-1].y } : proj(rn.L, P(rn.b));
+      return { S, E };
+    });
+    // 円弧に食われて直線がほとんど残らない「直線」は、曲線の一部だったので外してやり直す
+    let worst = -1, wv = Infinity;
+    runs.forEach((rn, j)=>{
+      const { S, E } = SE[j], st = (E.x-S.x)*rn.L.ux + (E.y-S.y)*rn.L.uy;
+      const need = Math.max(6, 0.2*rn.L.len);
+      if (st < need && st/need < wv){ wv = st/need; worst = j; }
+    });
+    if (worst >= 0){ runs.splice(worst, 1); continue; }
+    if (!refit){
+      // 円弧の始まりまで含めて引いた直線を、まっすぐな部分だけで引き直す
+      refit = true;
+      runs = runs.map((rn, j)=>{
+        const { S, E } = SE[j], L = rn.L;
+        const sS = (S.x-L.x)*L.ux + (S.y-L.y)*L.uy, sE = (E.x-L.x)*L.ux + (E.y-L.y)*L.uy, list = [];
+        for (let i=rn.a-k; i<=rn.b+k; i++){
+          if (!closed && (i < 0 || i > n-1)) continue;
+          const q = P(i), t = (q.x-L.x)*L.ux + (q.y-L.y)*L.uy;
+          if (t < sS+2 || t > sE-2) continue;
+          if (Math.abs(-(q.x-L.x)*L.uy + (q.y-L.y)*L.ux) > 2) continue;
+          list.push(q);
+        }
+        if (list.length < 8) return rn;
+        const f = fitList(list, list[0], list[list.length-1]); f.len = L.len;
+        return { a:rn.a, b:rn.b, L:f };
+      });
+      continue;
+    }
+    // できあがり
+    const out = [];
+    if (!closed){
+      const r0 = runs[0], S0 = SE[0].S;
+      if (Math.hypot(S0.x-pts[0].x, S0.y-pts[0].y) > 1e-6){
+        const seg = []; for (let i=0;i<=r0.a;i++) seg.push(P(i)); phBlendEnds(seg, pts[0], S0);
+        const t1 = vnorm(vsub(P(Math.min(r0.a, 4)), pts[0]));
+        out.push(...(seg.length < 4 ? [[pts[0], null, null, S0]] : phFitDP(seg, null, { x:-r0.L.ux, y:-r0.L.uy })));
+      }
+    }
+    runs.forEach((rn, j)=>{
+      const { S, E } = SE[j];
+      if (Math.hypot(E.x-S.x, E.y-S.y) > 1e-6) out.push([S, null, null, E]);
+      if (j < gaps.length) out.push(...gaps[j].cubics);
+    });
+    if (!closed){
+      const rl = runs[R-1], El = SE[R-1].E;
+      if (Math.hypot(El.x-pts[n-1].x, El.y-pts[n-1].y) > 1e-6){
+        const seg = []; for (let i=rl.b;i<=n-1;i++) seg.push(P(i)); phBlendEnds(seg, El, pts[n-1]);
+        const t2 = vnorm(vsub(P(Math.max(rl.b, n-5)), pts[n-1]));
+        out.push(...(seg.length < 4 ? [[El, null, null, pts[n-1]]] : phFitDP(seg, { x:rl.L.ux, y:rl.L.uy }, null)));
+      }
+    }
+    return out.length ? out : null;
+  }
+  return null;
+}
+// 直線の無い丸い形が、ほぼ真円なら4点の円にする
+function phCircle(pts){
+  const n = pts.length;
+  if (n < 12) return null;
+  let sx=0, sy=0, sxx=0, syy=0, sxy=0, sxz=0, syz=0, sz=0;
+  for (const p of pts){ const z = p.x*p.x+p.y*p.y; sx+=p.x; sy+=p.y; sxx+=p.x*p.x; syy+=p.y*p.y; sxy+=p.x*p.y; sxz+=p.x*z; syz+=p.y*z; sz+=z; }
+  // x²+y² + Dx + Ey + F = 0 を最小二乗で
+  const M = [[sxx, sxy, sx, -sxz], [sxy, syy, sy, -syz], [sx, sy, n, -sz]];
+  for (let c=0;c<3;c++){
+    let p = c; for (let r=c+1;r<3;r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    if (Math.abs(M[c][c]) < 1e-12) return null;
+    for (let r=0;r<3;r++){ if (r===c) continue; const f = M[r][c]/M[c][c]; for (let q=c;q<4;q++) M[r][q] -= f*M[c][q]; }
+  }
+  const D = M[0][3]/M[0][0], E = M[1][3]/M[1][1], F = M[2][3]/M[2][2];
+  const cx = -D/2, cy = -E/2, r = Math.sqrt(cx*cx+cy*cy-F);
+  if (!(r > 3)) return null;
+  let ss = 0, mx = 0;
+  for (const p of pts){ const d = Math.abs(Math.hypot(p.x-cx, p.y-cy) - r); ss += d*d; if (d > mx) mx = d; }
+  // 毛羽のある布でも丸は丸として4点で。楕円やたまご形はズレが数mm以上になるので混ざらない
+  if (!(Math.sqrt(ss/n) < 0.8 && mx < Math.max(2.5, 0.01*r))) return null;
+  let ar = 0; for (let i=0;i<n;i++){ const a = pts[i], b = pts[(i+1)%n]; ar += a.x*b.y - b.x*a.y; }
+  const s = ar > 0 ? 1 : -1, h = 0.5523*r, out = [];
+  const at = (k)=>{ const a = s*k*Math.PI/2; return { p:{ x:cx+r*Math.cos(a), y:cy+r*Math.sin(a) }, t:{ x:-s*Math.sin(a), y:s*Math.cos(a) } }; };
+  for (let k=0;k<4;k++){
+    const A = at(k), B = at(k+1);
+    out.push([A.p, { x:A.p.x+A.t.x*h, y:A.p.y+A.t.y*h }, { x:B.p.x-B.t.x*h, y:B.p.y-B.t.y*h }, B.p]);
+  }
+  return out;
+}
+// 角を見つけて印を付け、合体機能と同じ当てはめ(ringToNodes)で直線＋曲線のパーツにする
+function phFitNodes(ring, wp){
+  const n = ring.length;
+  let per = 0; for (let i=0;i<n;i++){ const a = ring[i], b = ring[(i+1)%n]; per += Math.hypot(b.x-a.x, b.y-a.y); }
+  // 角の見つけ方：その点の前後3〜20mmの区間それぞれに直線を当て、2本が35°以上折れていれば角。
+  // 3mmほどの近さで曲がり具合を見ると、ふわふわした布（ブークレなど）の毛羽の出っぱりを角と間違える。
+  // 17mmの区間に直線を当てれば毛羽は平均されて消え、本当の角だけが残る。
+  const st = per/n, k2 = Math.max(1, Math.round(3/st)), k12 = Math.max(k2+3, Math.round(20/st));
+  const R = (i)=> ring[((i%n)+n)%n];
+  const armDir = (from, to)=>{                       // from→to の向きに合わせた直線の向き
+    let mx = 0, my = 0, c = 0;
+    const s0 = Math.min(from, to), s1 = Math.max(from, to);
+    for (let j=s0;j<=s1;j++){ const q = R(j); mx += q.x; my += q.y; c++; }
+    mx /= c; my /= c;
+    let sxx = 0, sxy = 0, syy = 0;
+    for (let j=s0;j<=s1;j++){ const q = R(j), dx = q.x-mx, dy = q.y-my; sxx += dx*dx; sxy += dx*dy; syy += dy*dy; }
+    const th = 0.5*Math.atan2(2*sxy, sxx-syy); let ux = Math.cos(th), uy = Math.sin(th);
+    const A = R(from), B = R(to);
+    if ((B.x-A.x)*ux + (B.y-A.y)*uy < 0){ ux = -ux; uy = -uy; }
+    return { ux, uy };
+  };
+  // 丸めた角（半径2〜3cm）も遠くから見ると折れて見える。本当の角は、近く（前後2〜8mm）で見ても
+  // 同じくらい折れている。近くで半分も曲がっていなければ、角ではなく丸みとして曲線で扱う
+  const s2 = Math.max(1, Math.round(2/st)), s8 = Math.max(s2+2, Math.round(8/st));
+  const angL = new Float32Array(n), angN = new Float32Array(n);
+  const turn = (a, b)=> Math.acos(Math.max(-1, Math.min(1, a.ux*b.ux + a.uy*b.uy)))*180/Math.PI;
+  for (let i=0;i<n;i++){
+    angL[i] = turn(armDir(i-k12, i-k2), armDir(i+k2, i+k12));
+    angN[i] = turn(armDir(i-s8, i-s2), armDir(i+s2, i+s8));
+  }
+  const kw = Math.max(2, Math.round(6/st));
+  // 遠くで一番折れている点（前後6mmで最大）を候補にし、そのすぐ近く（±3mm）でも折れているかを見る。
+  // 近くで半分も曲がっていなければ丸み。80°以上折れる鋭い先端は、先が少しつぶれていても4割でよい
+  for (let i=0;i<n;i++){
+    ring[i]._corner = false;
+    let top = angL[i] > 35;
+    for (let j=1; j<=kw && top; j++){
+      if (angL[(i-j+n)%n] > angL[i] || angL[(i+j)%n] >= angL[i]) top = false;
+    }
+    if (!top) continue;
+    let near = 0;
+    for (let j=-k2; j<=k2; j++) near = Math.max(near, angN[((i+j)%n+n)%n]);
+    const need = angL[i] >= 80 ? 0.4 : 0.5;
+    if (near >= need*angL[i]) ring[i]._corner = true;
+  }
+  // 写真のふちは紙の毛羽や影で揺れる。細かく合わせようとすると直線まで点だらけになるので、
+  // 許容のズレは0.8mm（画像が粗い時はさらに広げる）
+  const tol = Math.max(0.8, 1.6/wp.ppm);
+  const r = ringCCW(ring), cs = [];
+  r.forEach((p,i)=>{ if (p._corner) cs.push(i); });
+  // 角をまたがずに、さらにならす（σ≒1.6mm。半径2cm以上の曲線はほとんど変わらない）
+  const smooth = (pts, closed)=>{
+    const m = pts.length, R = 5, out = [];
+    for (let i=0;i<m;i++){
+      if (!closed && (i===0 || i===m-1)){ out.push({ x:pts[i].x, y:pts[i].y }); continue; }
+      let x = 0, y = 0, ws = 0;
+      for (let k=-R;k<=R;k++){
+        let j = i+k;
+        if (closed) j = (j%m+m)%m; else j = Math.max(0, Math.min(m-1, j));
+        const v = Math.exp(-k*k/8); x += pts[j].x*v; y += pts[j].y*v; ws += v;
+      }
+      out.push({ x:x/ws, y:y/ws });
+    }
+    return out;
+  };
+  let cubics = [];
+  if (cs.length < 2){                                   // 角が無い（角丸の四角・丸い）形
+    const sm = smooth(r, true);
+    cubics = phCircle(sm);
+    if (!cubics){
+      const la = phLineArc(sm, true, tol), dp = phFitDPClosed(sm);
+      cubics = phPreferLA(la, dp) ? la : dp;
+    }
+    if (!cubics) return ringToNodes(sm, tol);
+  } else {
+  const rn = r.length, spans = [];
+  for (let c=0;c<cs.length;c++){
+    const s0 = cs[c], e0 = cs[(c+1)%cs.length], raw = [];
+    for (let i=s0;;i=(i+1)%rn){ raw.push(r[i]); if (i===e0) break; }
+    const pts = smooth(raw, false);
+    // 角の近くは写真だと丸まるので、まん中の部分だけで「まっすぐか」を見る。
+    // 最大のズレではなく平均で見る（紙の毛羽1か所に負けないように）
+    const cut = Math.min(Math.floor(pts.length*0.15), 8), mid = pts.slice(cut, pts.length-cut);
+    let line = null, straight = false;
+    if (mid.length >= 4){
+      let mx = 0, my = 0; for (const q of mid){ mx += q.x; my += q.y; } mx /= mid.length; my /= mid.length;
+      let sxx = 0, sxy = 0, syy = 0;
+      for (const q of mid){ const dx = q.x-mx, dy = q.y-my; sxx += dx*dx; sxy += dx*dy; syy += dy*dy; }
+      const th = 0.5*Math.atan2(2*sxy, sxx-syy), ux = Math.cos(th), uy = Math.sin(th);
+      let ss = 0, worst = 0;
+      for (const q of mid){ const d = Math.abs(-(q.x-mx)*uy + (q.y-my)*ux); ss += d*d; worst = Math.max(worst, d); }
+      line = { x:mx, y:my, ux, uy };
+      // 長い辺ほど、布のたるみやレンズのゆがみで少し波打つので、許容を長さに合わせて広げる
+      const len = Math.hypot(pts[pts.length-1].x-pts[0].x, pts[pts.length-1].y-pts[0].y);
+      straight = Math.sqrt(ss/mid.length) < Math.max(0.5, 0.0018*len) && worst < Math.max(2.5, 0.006*len);
+    }
+    // 曲がった区間でも、角のすぐ横がまっすぐなら、その向きの直線を角の位置合わせに使う
+    const endLine = (fromStart)=>{
+      const q = fromStart ? pts : pts.slice().reverse(), sel = [];
+      let L = 0;
+      for (let i=1;i<q.length;i++){ L += Math.hypot(q[i].x-q[i-1].x, q[i].y-q[i-1].y); if (L > 20) break; if (L >= 3) sel.push(q[i]); }
+      if (sel.length < 6) return null;
+      let mx = 0, my = 0; for (const t of sel){ mx += t.x; my += t.y; } mx /= sel.length; my /= sel.length;
+      let sxx = 0, sxy = 0, syy = 0;
+      for (const t of sel){ const dx = t.x-mx, dy = t.y-my; sxx += dx*dx; sxy += dx*dy; syy += dy*dy; }
+      const th = 0.5*Math.atan2(2*sxy, sxx-syy), ux = Math.cos(th), uy = Math.sin(th);
+      for (const t of sel) if (Math.abs(-(t.x-mx)*uy + (t.y-my)*ux) > 0.6) return null;
+      return { x:mx, y:my, ux, uy };
+    };
+    spans.push({ pts, line, straight, head: straight ? line : endLine(true), tail: straight ? line : endLine(false) });
+  }
+  // 両どなりが直線の角は、2本の直線が交わる所へ置き直す（丸まって内側に寄ったぶんを戻す）
+  const cornerAt = spans.map((sp, c)=>{
+    const pv = spans[(c-1+spans.length)%spans.length], P = sp.pts[0];
+    const a = pv.tail, b = sp.head;
+    if (!a || !b) return P;
+    const den = a.ux*b.uy - a.uy*b.ux;
+    if (Math.abs(den) < 0.17) return P;                  // ほぼ平行（10°未満）なら交点が遠すぎる
+    const t = ((b.x-a.x)*b.uy - (b.y-a.y)*b.ux) / den;
+    const X = { x: a.x + a.ux*t, y: a.y + a.uy*t };
+    return Math.hypot(X.x-P.x, X.y-P.y) < 6 ? X : P;
+  });
+  spans.forEach((sp, c)=>{
+    const A = cornerAt[c], B = cornerAt[(c+1)%spans.length];
+    if (sp.straight){ cubics.push([A, null, null, B]); return; }
+    const pts = sp.pts.slice(); pts[0] = A; pts[pts.length-1] = B;
+    // 「直線＋円弧」と「曲線だけ」の両方で当てはめ、点がはっきり少なくなる時だけ「曲線だけ」を使う
+    // （直線と円弧のほうが、まっすぐな辺や丸めた角を正確に・型紙らしく表せるので、少しの差なら優先）
+    const la = phLineArc(pts, false, tol), dp = phFitDP(pts, null, null);
+    cubics.push(...(phPreferLA(la, dp) ? la : dp));
+  });
+  }
+  const nodes = [];
+  for (let i=0;i<cubics.length;i++){
+    const cur = cubics[i], prev = cubics[(i-1+cubics.length)%cubics.length], p = cur[0];
+    nodes.push({ x:p.x, y:p.y,
+      hIn:  prev[2] ? { x: prev[2].x - p.x, y: prev[2].y - p.y } : null,
+      hOut: cur[1]  ? { x: cur[1].x  - p.x, y: cur[1].y  - p.y } : null });
+  }
+  // とがった角（鋭角）は写真だと先が丸まり、1.5cm未満の短い辺ができる。
+  // 両どなりが直線なら、その2本を延ばした交点にまとめて、とがった角に戻す
+  const plain = (a,b)=> !a.hOut && !b.hIn;
+  for (let changed = true; changed && nodes.length > 3; ){
+    changed = false;
+    for (let i=0;i<nodes.length;i++){
+      const m = nodes.length, P = nodes[(i-1+m)%m], A = nodes[i], Bn = nodes[(i+1)%m], N = nodes[(i+2)%m];
+      if (!plain(P,A) || !plain(A,Bn) || !plain(Bn,N)) continue;
+      if (Math.hypot(Bn.x-A.x, Bn.y-A.y) >= 15) continue;
+      const ux = A.x-P.x, uy = A.y-P.y, vx = N.x-Bn.x, vy = N.y-Bn.y;
+      const den = ux*vy - uy*vx, lu = Math.hypot(ux,uy), lv = Math.hypot(vx,vy);
+      if (!lu || !lv || Math.abs(den)/(lu*lv) < 0.2) continue;
+      const t = ((Bn.x-P.x)*vy - (Bn.y-P.y)*vx)/den, X = { x:P.x+ux*t, y:P.y+uy*t };
+      if (Math.hypot(X.x-(A.x+Bn.x)/2, X.y-(A.y+Bn.y)/2) > 15) continue;
+      A.x = X.x; A.y = X.y; A.hIn = null; A.hOut = null;
+      nodes.splice((i+1)%m, 1); changed = true; break;
+    }
+  }
+  // 直線と直線がほとんど折れずにつながる点（3°未満）は、布の毛羽で出来たにせの角なので消す
+  for (let changed = true; changed && nodes.length > 3; ){
+    changed = false;
+    for (let i=0;i<nodes.length;i++){
+      const P = nodes[(i-1+nodes.length)%nodes.length], C = nodes[i], N = nodes[(i+1)%nodes.length];
+      if (C.hIn || C.hOut || P.hOut || N.hIn) continue;
+      const a1 = Math.atan2(C.y-P.y, C.x-P.x), a2 = Math.atan2(N.y-C.y, N.x-C.x);
+      let da = Math.abs(a2-a1); if (da > Math.PI) da = 2*Math.PI - da;
+      if (da < 3*Math.PI/180){ nodes.splice(i,1); changed = true; break; }
+    }
+  }
+  return dropCollinear(nodes, tol);
+}
+function phDetect(){
+  const wp = PHOTO.warp; if (!wp) return;
+  const { w, h, ppm } = wp;
+  const sens = +phEl("pi-sens").value;
+  const thr = Math.max(4, Math.min(250, wp.otsu * Math.pow(2, -sens/40)));
+  let m = new Uint8Array(w*h);
+  for (let i=0;i<w*h;i++) m[i] = (wp.valid[i] && wp.dist[i] > thr) ? 1 : 0;
+  const r = Math.max(1, Math.round(0.8*ppm));
+  m = phMorph(phMorph(m,w,h,r,true), w,h,r,false);     // 小さな欠けを埋める
+  m = phMorph(phMorph(m,w,h,r,false), w,h,r,true);     // 小さなゴミを消す
+  // かたまりに番号を付ける
+  const lab = new Int32Array(w*h), stack = new Int32Array(w*h), comps = [];
+  let nid = 0;
+  for (let i=0;i<w*h;i++){
+    if (!m[i] || lab[i]) continue;
+    nid++; let sp = 0, area = 0, edge = false;
+    stack[sp++] = i; lab[i] = nid;
+    while (sp){
+      const j = stack[--sp], x = j % w, y = (j / w)|0; area++;
+      if (x===0 || y===0 || x===w-1 || y===h-1){ edge = true; }
+      const nb = [x>0 ? j-1 : -1, x<w-1 ? j+1 : -1, y>0 ? j-w : -1, y<h-1 ? j+w : -1];
+      for (const q of nb){
+        if (q < 0) continue;
+        if (!wp.valid[q]) edge = true;
+        if (m[q] && !lab[q]){ lab[q] = nid; stack[sp++] = q; }
+      }
+    }
+    comps.push({ id:nid, start:i, area, edge });
+  }
+  const prev = PHOTO.found, found = [];
+  for (const c of comps){
+    // 写真のふちで切れているもの（＝背景や見切れた物）と、3cm角より小さいゴミは除く
+    if (c.edge || c.area/(ppm*ppm) < 900) continue;
+    const px = phTrace(lab, w, h, c.id, c.start % w, (c.start / w)|0);
+    if (px.length < 8) continue;
+    const ring = phRingMM(px, wp);
+    const nodes = phFitNodes(ring, wp);
+    if (!nodes || nodes.length < 2) continue;
+    let x0=Infinity, y0=Infinity, x1=-Infinity, y1=-Infinity;
+    for (const p of ring){ x0=Math.min(x0,p.x); y0=Math.min(y0,p.y); x1=Math.max(x1,p.x); y1=Math.max(y1,p.y); }
+    // 基準の紙そのものは、最初は「取り込まない」にしておく
+    const near = (a,b,L)=> Math.abs(a-b) < L*0.06 + 3;
+    const isRef = near(x0,0,wp.W) && near(x1,wp.W,wp.W) && near(y0,0,wp.H) && near(y1,wp.H,wp.H);
+    const cx = (x0+x1)/2, cy = (y0+y1)/2;
+    let sel = !isRef;
+    for (const f of prev) if (phInRing(ring, f.cx, f.cy)){ sel = f.sel; break; }   // 感度を動かしても選び方を覚えておく
+    found.push({ ring, nodes, sel, isRef, area: c.area/(ppm*ppm), bb:{x0,y0,x1,y1}, cx, cy });
+  }
+  PHOTO.found = found;
+}
+// 選んだ型紙をパーツとして図面に入れる。いまある図の右どなりに、写真どおりの並びで置く。
+function phImport(){
+  const sel = PHOTO.found.filter(f=>f.sel);
+  if (!sel.length){ toast("取り込む型紙をクリックして選んでください"); return; }
+  pushUndo();
+  let minx = Infinity, miny = Infinity;
+  for (const f of sel){ minx = Math.min(minx, f.bb.x0); miny = Math.min(miny, f.bb.y0); }
+  const b = contentBounds();
+  const dx = b ? b.maxx + 50 - minx : -minx, dy = b ? b.miny - miny : -miny;
+  for (const f of sel){
+    const nodes = f.nodes.map(nd=>({ x: nd.x+dx, y: nd.y+dy,
+      hIn: nd.hIn ? { x:nd.hIn.x, y:nd.hIn.y } : null, hOut: nd.hOut ? { x:nd.hOut.x, y:nd.hOut.y } : null }));
+    newPart(nodes, true);
+  }
+  phClose();
+  saveLocal(); fitView();
+  toast(sel.length + "個の型紙をパーツにしました（⌘Zで取り消せます）");
+}
 </script>
 </body>
 </html>
