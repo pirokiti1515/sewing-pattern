@@ -9163,7 +9163,7 @@ phEl("pi-teach-reset").addEventListener("click", ()=>{
     for (const c of wp.bgs) d = Math.min(d, Math.hypot(wp.fb[o]-c[0], wp.fb[o+1]-c[1], wp.fb[o+2]-c[2]));
     wp.dist[i] = d > 255 ? 255 : d|0;
   }
-  wp.fgs = []; wp.taps = []; wp.otsu = wp.autoOtsu; PHOTO.teach = false; PHOTO.found = [];
+  wp.fgs = []; wp.taps = []; wp.tapAt = []; wp.otsu = wp.autoOtsu; PHOTO.teach = false; PHOTO.found = [];
   phEl("pi-sens").value = 0; phTeachUI(); phDetect(); phDraw();
 });
 // 開いている間は、裏の図面のショートカット（Delete・⌘Zなど）を効かせない
@@ -9481,6 +9481,7 @@ function phTeachAt(X, Y){
   if (!n) return false;
   const tapCol = [a/n, b/n, c/n];
   wp.taps = (wp.taps || []).concat([tapCol]);
+  wp.tapAt = (wp.tapAt || []).concat([{ x:X, y:Y }]);
   wp.fgs = wp.taps.slice();
   phScore(wp);
   // 布は光の当たり方で明るい所・暗い所がある。タップした1色だけだと、明るい所が背景扱いになって
@@ -10184,12 +10185,15 @@ function phDetect(){
   // かたまりに番号を付ける
   const lab = new Int32Array(w*h), stack = new Int32Array(w*h), comps = [];
   let nid = 0;
+  // 基準の紙が置いてある範囲（ふちのにじみ分だけ5mm広め）。画素の番号で持つ
+  const rx0 = (-5-wp.ox)*ppm, rx1 = (wp.W+5-wp.ox)*ppm, ry0 = (-5-wp.oy)*ppm, ry1 = (wp.H+5-wp.oy)*ppm;
   for (let i=0;i<w*h;i++){
     if (!m[i] || lab[i]) continue;
-    nid++; let sp = 0, area = 0, edge = false;
+    nid++; let sp = 0, area = 0, inRef = 0, edge = false;
     stack[sp++] = i; lab[i] = nid;
     while (sp){
       const j = stack[--sp], x = j % w, y = (j / w)|0; area++;
+      if (x>=rx0 && x<=rx1 && y>=ry0 && y<=ry1) inRef++;
       if (x===0 || y===0 || x===w-1 || y===h-1){ edge = true; }
       const nb = [x>0 ? j-1 : -1, x<w-1 ? j+1 : -1, y>0 ? j-w : -1, y<h-1 ? j+w : -1];
       for (const q of nb){
@@ -10198,7 +10202,7 @@ function phDetect(){
         if (m[q] && !lab[q]){ lab[q] = nid; stack[sp++] = q; }
       }
     }
-    comps.push({ id:nid, start:i, area, edge });
+    comps.push({ id:nid, start:i, area, inRef, edge });
   }
   const prev = PHOTO.found, found = [];
   for (const c of comps){
@@ -10211,12 +10215,16 @@ function phDetect(){
     if (!nodes || nodes.length < 2) continue;
     let x0=Infinity, y0=Infinity, x1=-Infinity, y1=-Infinity;
     for (const p of ring){ x0=Math.min(x0,p.x); y0=Math.min(y0,p.y); x1=Math.max(x1,p.x); y1=Math.max(y1,p.y); }
-    // 基準の紙そのものは、最初は「取り込まない」にしておく
-    const near = (a,b,L)=> Math.abs(a-b) < L*0.06 + 3;
-    const isRef = near(x0,0,wp.W) && near(x1,wp.W,wp.W) && near(y0,0,wp.H) && near(y1,wp.H,wp.H);
+    // 基準の紙は、最初は「取り込まない」にしておく。
+    // 外枠の大きさでは見ない：影や床の線が細くくっつくと外枠だけ大きくなり、紙だと分からなくなる。
+    // 面積のほとんどが紙の範囲に入っていれば紙（または紙のかけら）とみなす。
+    // ただし、紙の上に置いた小さな型紙を色の指定でタップした時は、それを型紙として扱う
+    const tapped = (wp.tapAt || []).some(t=>phInRing(ring, t.x, t.y));
+    const isRef = c.inRef > c.area*0.8 && !(tapped && c.inRef/(ppm*ppm) < wp.W*wp.H*0.6);
     const cx = (x0+x1)/2, cy = (y0+y1)/2;
     let sel = !isRef;
-    for (const f of prev) if (phInRing(ring, f.cx, f.cy)){ sel = f.sel; break; }   // 感度を動かしても選び方を覚えておく
+    // 感度を動かしても選び方を覚えておく（紙と型紙の間では引き継がない）
+    for (const f of prev) if (f.isRef===isRef && phInRing(ring, f.cx, f.cy)){ sel = f.sel; break; }
     found.push({ ring, nodes, sel, isRef, area: c.area/(ppm*ppm), bb:{x0,y0,x1,y1}, cx, cy });
   }
   PHOTO.found = found;
