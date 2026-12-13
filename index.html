@@ -8976,8 +8976,14 @@ function phDraw1(g){
   if (PHOTO.drag >= 0) phLoupe(g);
 }
 // 拡大鏡：指で隠れる角を、画面の隅に4倍で見せる
+// 拡大の円の大きさ（半径）。画面が大きいほど大きく見せる。
+// つかんでいる点と反対側に出すので、横幅の半分を超えない（＝点に重ならない）大きさまで
+function phLoupeR(v){
+  return Math.max(60, Math.min(200, v.H*0.28, (v.W/2 - 34)/2, (v.H - 28)/2));
+}
+const PH_LOUPE_ZOOM = 5;
 function phLoupe(g){
-  const p = PHOTO.corners[PHOTO.drag], v = PHOTO.vw, R = 78, z = v.s*4;
+  const p = PHOTO.corners[PHOTO.drag], v = PHOTO.vw, R = phLoupeR(v), z = v.s*PH_LOUPE_ZOOM;
   const sx = v.ox + p.x*v.s;
   const cx = sx < v.W/2 ? v.W - R - 14 : R + 14, cy = R + 14;
   g.save(); g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.clip();
@@ -9037,7 +9043,7 @@ function phDraw2(g){
 }
 // ②の画面でポイントを動かしている時の拡大鏡（取り込み後の写真を4倍で）
 function phLoupe2(g){
-  const wp = PHOTO.warp, v = PHOTO.vw, d = PHOTO.ndrag, p = d.f.nodes[d.i], R = 78, z = v.s*4;
+  const wp = PHOTO.warp, v = PHOTO.vw, d = PHOTO.ndrag, p = d.f.nodes[d.i], R = phLoupeR(v), z = v.s*PH_LOUPE_ZOOM;
   const px = (p.x-wp.ox)*wp.ppm, py = (p.y-wp.oy)*wp.ppm, sx = v.ox + px*v.s;
   const cx = sx < v.W/2 ? v.W - R - 14 : R + 14, cy = R + 14;
   g.save(); g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.clip();
@@ -9057,7 +9063,7 @@ function phLoupe2(g){
   g.strokeStyle = "#2563eb"; g.lineWidth = 2; g.stroke();
   g.restore();
   g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.lineWidth = 3; g.strokeStyle = "#f97316"; g.stroke();
-  g.beginPath(); g.moveTo(cx-8,cy); g.lineTo(cx+8,cy); g.moveTo(cx,cy-8); g.lineTo(cx,cy+8);
+  g.beginPath(); g.moveTo(cx-14,cy); g.lineTo(cx+14,cy); g.moveTo(cx,cy-14); g.lineTo(cx,cy+14);
   g.lineWidth = 1; g.strokeStyle = "#f97316"; g.stroke();
 }
 // 型紙の外寸（ラベル用）をポイントから計り直す
