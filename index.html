@@ -114,6 +114,9 @@
   }
   /* selection action bar - now inline in the top toolbar */
   #action-bar { gap: 6px; }
+  /* パーツを選んでいる間はバーが長くなるので、図面の名前を縮めてメニューが切れないようにする */
+  #proj-name { flex: 0 1 150px; min-width: 40px; }
+  #toolbar:has(#action-bar.show) #file-label { display: none !important; }
   #action-bar button {
     background: #374151; color: #f9fafb; border: 1px solid #4b5563;
     border-radius: 6px; padding: 5px 8px; font-size: 13px; cursor: pointer; line-height: 1;
@@ -629,6 +632,7 @@
         <button id="ab-mv-up"    title="上へ動かす（↑ キーでも）">↑</button>
         <button id="ab-mv-down"  title="下へ動かす（↓ キーでも）">↓</button>
       </span>
+      <button id="ab-straight" title="グリッドとのわずかなずれを一発で直す（写真から取り込んだ型紙などに）。3度・5mmより大きく傾いた辺はそのまま残します">⊞ まっすぐ</button>
       <button id="ab-dup" title="複製">⧉</button>
       <button id="ab-fliph" title="左右反転">⇋</button>
       <button id="ab-flipv" title="上下反転">⇅</button>
@@ -894,6 +898,8 @@
         <li>点をダブルクリック … 角 ↔ 曲線</li>
         <li>Shift+クリック … 点を追加</li>
         <li>右クリック … 色の変更・複製・削除</li>
+        <li><b>⊞ まっすぐ</b>（上のバー）… 写真から取り込んだ型紙の、グリッドとのわずかなずれを一発で直す
+            （3度・5mmより大きく傾いた辺は、わざと斜めにしてあるとみなしてそのまま残します）</li>
         <li>2つ以上まとめて選択 … 周りに □ が出て、つかむと全体の大きさを変えられる
             （Shift を押しながらだと縦横の比率が変わりません）</li>
         <li>文字をクリック … 上のバーで 字体・大きさ・色・太字・縦書き を変更できる</li>
@@ -1749,6 +1755,186 @@ function flipSelection(axis){
   // 文字も（パーツごと反転しているので位置だけ合わせる）
   for (const id of selTexts){ const t=project.texts.find(x=>x.id===id); if (t){ const q=fp(t); t.x=q.x; t.y=q.y; } }
   saveLocal(); render();
+}
+// ===== ⊞ まっすぐ：写真から取り込んだ型紙などの、グリッドとのわずかなずれを一発で直す =====
+// 1) 長い辺が水平・垂直になるように、全体を回す
+// 2) それでもわずかに傾いている辺を、ぴったり水平・垂直にする
+//    （角度3度以内で、ずれが5mm以内の辺だけ。それより傾いた辺は、わざと斜めにしてあるとみなして触らない）
+// 3) いちばん長い横の辺・縦の辺が、グリッドの線に乗るように置き直す
+const STRAIGHTEN_DEG = 3, STRAIGHTEN_MM = 5;
+const wrap90 = (a)=>{ a = ((a%90)+90)%90; return a > 45 ? a-90 : a; };   // 90度ごとに同じとみなした傾き（-45〜45）
+function straightenable(p){ return !!p && !p.kind && p.closed && p.nodes.length>=3; }
+// 輪郭の中の「まっすぐな辺」
+function ringStraightSegs(nodes){
+  const n = nodes.length, out = [];
+  for (let i=0;i<n;i++){
+    const A = nodes[i], B = nodes[(i+1)%n], dx = B.x-A.x, dy = B.y-A.y, len = Math.hypot(dx,dy);
+    if (len < 3) continue;
+    const off = (o)=> o ? Math.abs(o.x*dy - o.y*dx)/len : 0;       // 腕が辺の線からどれだけ離れているか
+    if (off(A.hOut) > 0.2 || off(B.hIn) > 0.2) continue;
+    out.push({ i, j:(i+1)%n, len, ang: Math.atan2(dy,dx)*180/Math.PI });
+  }
+  return out;
+}
+// 曲線だけの形は、とがった角どうしを結んだ線を傾きの目安にする（丸や楕円なら何も返さない）
+function ringCornerChords(nodes){
+  const n = nodes.length, cs = [];
+  for (let i=0;i<n;i++){
+    const P = nodes[(i-1+n)%n], Q = nodes[i], N = nodes[(i+1)%n];
+    const far = (o)=> o && Math.hypot(o.x,o.y) > 0.01;
+    const a = far(Q.hIn)  ? { x:-Q.hIn.x, y:-Q.hIn.y }
+            : far(P.hOut) ? { x:Q.x-P.x-P.hOut.x, y:Q.y-P.y-P.hOut.y } : { x:Q.x-P.x, y:Q.y-P.y };
+    const b = far(Q.hOut) ? Q.hOut
+            : far(N.hIn)  ? { x:N.x+N.hIn.x-Q.x, y:N.y+N.hIn.y-Q.y } : { x:N.x-Q.x, y:N.y-Q.y };
+    if (Math.abs(Math.atan2(a.x*b.y-a.y*b.x, a.x*b.x+a.y*b.y))*180/Math.PI > 30) cs.push(Q);
+  }
+  if (cs.length < 2) return [];
+  return cs.map((A,k)=>{ const B = cs[(k+1)%cs.length];
+    return { len: Math.hypot(B.x-A.x,B.y-A.y), ang: Math.atan2(B.y-A.y,B.x-A.x)*180/Math.PI }; }).filter(c=>c.len>3);
+}
+// 辺の傾きから、全体を何度回せばよいかを決める。長い辺ほど重く見る。
+// もともと水平・垂直に近い辺があれば、そちらを優先する（斜めの長い辺に合わせて倒してしまわないように）
+function straightenAngle(segs){
+  let best = null;
+  for (const c of segs){
+    const c0 = wrap90(c.ang); let w = 0, sum = 0;
+    for (const s of segs){ const d = wrap90(s.ang - c0); if (Math.abs(d) <= STRAIGHTEN_DEG){ w += s.len; sum += s.len*d; } }
+    const sc = w * (Math.abs(c0) <= 6 ? 3 : 1);
+    if (!best || sc > best.sc) best = { sc, tilt: wrap90(c0 + sum/w) };
+  }
+  return best ? -best.tilt : 0;
+}
+// まっすぐな辺もとがった角も無い形（角丸の四角・楕円など）は、囲む四角がいちばん小さくなる向きに回す。
+// 丸はどの向きでも同じ大きさなので、目安なし（null）
+function boxAngle(parts){
+  const pts = parts.flatMap(p=>flattenNodes(p.nodes, true));
+  const area = (deg)=>{
+    const r = deg*Math.PI/180, c = Math.cos(r), s = Math.sin(r);
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const q of pts){ const x = q.x*c-q.y*s, y = q.x*s+q.y*c;
+      x0 = Math.min(x0,x); x1 = Math.max(x1,x); y0 = Math.min(y0,y); y1 = Math.max(y1,y); }
+    return (x1-x0)*(y1-y0);
+  };
+  let best = 0, lo = area(0), hi = lo;
+  for (let a=-44.5; a<=45; a+=0.5){ const v = area(a); if (v < lo){ lo = v; best = a; } if (v > hi) hi = v; }
+  if (hi < lo*1.04) return null;
+  const mid = best;
+  for (let a=mid-0.5; a<=mid+0.5; a+=0.02){ const v = area(a); if (v < lo){ lo = v; best = a; } }
+  return best;
+}
+// ほぼ水平・ほぼ垂直の辺を、ぴったりにする。直した辺の一覧を返す
+function snapRingStraight(nodes){
+  const segs = ringStraightSegs(nodes).sort((a,b)=> b.len-a.len), n = nodes.length;
+  const done = [];
+  for (const ax of ["y","x"]){                                    // y をそろえる＝水平、x をそろえる＝垂直
+    const id = nodes.map((_,i)=>i), v0 = nodes.map(q=>q[ax]), use = [];
+    for (const s of segs){
+      const tilt = wrap90(s.ang), horiz = Math.abs(Math.cos(s.ang*Math.PI/180)) > Math.SQRT1_2;
+      if (horiz !== (ax==="y") || Math.abs(tilt) > STRAIGHTEN_DEG) continue;
+      // つながった辺をまとめた時に、全体のずれが5mmを超えるなら直さない（ゆるい曲がりをつぶさない）
+      const a = id[s.i], b = id[s.j], vs = v0.filter((_,k)=> id[k]===a || id[k]===b);
+      if (Math.max(...vs) - Math.min(...vs) > STRAIGHTEN_MM) continue;
+      for (let k=0;k<n;k++) if (id[k]===b) id[k] = a;
+      use.push(s);
+    }
+    const acc = {};
+    for (const s of use){ const g = acc[id[s.i]] = acc[id[s.i]] || { w:0, v:0 }; g.w += s.len; g.v += s.len*(v0[s.i]+v0[s.j])/2; }
+    nodes.forEach((q,k)=>{ const g = acc[id[k]]; if (g) q[ax] = g.v/g.w; });
+    for (const s of use) done.push({ i:s.i, j:s.j, len:s.len, ax, ang:s.ang });
+  }
+  // 直した辺からなめらかにつながる曲線は、つなぎ目が折れないように腕の向きも合わせる
+  for (const s of done){
+    const A = nodes[s.i], B = nodes[s.j], dx = B.x-A.x, dy = B.y-A.y, L = Math.hypot(dx,dy) || 1;
+    const ux = dx/L, uy = dy/L;
+    const fix = (o)=>{
+      if (!o) return o;
+      const l = Math.hypot(o.x,o.y); if (l < 0.01) return o;
+      const r = s.ang*Math.PI/180, c = (o.x*Math.cos(r)+o.y*Math.sin(r))/l;
+      return Math.abs(c) > 0.99 ? { x:ux*l*Math.sign(c), y:uy*l*Math.sign(c) } : o;
+    };
+    A.hIn = fix(A.hIn); A.hOut = fix(A.hOut); B.hIn = fix(B.hIn); B.hOut = fix(B.hOut);
+  }
+  return done;
+}
+function straightenParts(ids){
+  // グループは1つのかたまりとして、一緒に回して一緒に動かす
+  const units = new Map();
+  for (const id of ids){
+    const p = project.parts.find(q=>q.id===id);
+    if (straightenable(p)){ const k = p.group || p.id; if (!units.has(k)) units.set(k, []); units.get(k).push(p); }
+  }
+  if (!units.size){ toast("まっすぐにしたい布のパーツを選んでください"); return; }
+  const grid = Math.max(1, parseFloat(document.getElementById("grid-size").value) || 10);
+  const before = JSON.stringify(project.parts), texts0 = JSON.stringify(project.texts);
+  const undo0 = snap();                       // 何も変わらなかった時に ⌘Z の履歴を汚さないよう、最後に積む
+  let edges = 0, maxRot = 0, maxFix = 0, noClue = 0, moved = 0;
+  const textDone = new Set();
+  for (const parts of units.values()){
+    let segs = parts.flatMap(p=>ringStraightSegs(p.nodes));
+    const per = parts.reduce((t,p)=> t + p.nodes.reduce((u,q,i)=>{ const r = p.nodes[(i+1)%p.nodes.length]; return u+Math.hypot(r.x-q.x,r.y-q.y); },0), 0);
+    if (segs.reduce((t,s)=>t+s.len,0) < per*0.15) segs = parts.flatMap(p=>ringCornerChords(p.nodes));
+    const deg = segs.length ? straightenAngle(segs) : boxAngle(parts);
+    if (deg === null){ noClue++; continue; }
+    const rad = deg*Math.PI/180, cos = Math.cos(rad), sin = Math.sin(rad);
+    const all = parts.flatMap(p=>p.nodes);
+    const c = { x: all.reduce((t,q)=>t+q.x,0)/all.length, y: all.reduce((t,q)=>t+q.y,0)/all.length };
+    const rot = (q)=>({ x:c.x+(q.x-c.x)*cos-(q.y-c.y)*sin, y:c.y+(q.x-c.x)*sin+(q.y-c.y)*cos });
+    const rotOff = (o)=> o ? { x:o.x*cos-o.y*sin, y:o.x*sin+o.y*cos } : null;
+    const turn = (nd)=>{ const q = rot(nd); nd.x = q.x; nd.y = q.y; nd.hIn = rotOff(nd.hIn); nd.hOut = rotOff(nd.hOut); };
+    // 乗っている線・合印・文字は、動かす前に控えておく
+    const uids = parts.map(p=>p.id), riders = ridersOf(uids).filter(r=>r.kind!=="mdim");
+    const notches = captureNotches(uids.map(id=>({ partId:id })));
+    const texts = project.texts.filter(t=> selTexts.includes(t.id) && !textDone.has(t.id));
+    for (const p of parts){ p.nodes.forEach(turn); (p.holes||[]).forEach(h=>h.forEach(turn)); }
+    riders.forEach(r=>r.nodes.forEach(turn));
+    texts.forEach(t=>{ const q = rot(t); t.x = q.x; t.y = q.y; textDone.add(t.id); });
+    const old = parts.map(p=>({ p, pre:{ closed:true, nodes:JSON.parse(JSON.stringify(p.nodes)) } }));
+    const snapped = [];
+    for (const { p, pre } of old){
+      for (const s of snapRingStraight(p.nodes)) snapped.push({ ...s, pos: p.nodes[s.i][s.ax] });
+      p.nodes.forEach((q,i)=>{ maxFix = Math.max(maxFix, Math.hypot(q.x-pre.nodes[i].x, q.y-pre.nodes[i].y)); });
+    }
+    // 輪郭の近い所が動いた分だけ、中の物も一緒にずらす
+    const follow = (q)=>{
+      let b = null;
+      for (const o of old){ const r = outlineParamOf(o.pre, q); if (!b || r.d < b.r.d) b = { o, r }; }
+      const a = outlinePointAt(b.o.p, b.r.i, b.r.t), z = outlinePointAt(b.o.pre, b.r.i, b.r.t);
+      return { x:a.x-z.x, y:a.y-z.y };
+    };
+    const shift = (q, d)=>{ q.x += d.x; q.y += d.y; };
+    for (const p of parts) for (const h of (p.holes||[])){
+      const d = follow({ x:h.reduce((t,q)=>t+q.x,0)/h.length, y:h.reduce((t,q)=>t+q.y,0)/h.length });
+      h.forEach(q=>shift(q, d)); snapRingStraight(h);
+    }
+    riders.forEach(r=>r.nodes.forEach(q=>shift(q, follow(q))));
+    texts.forEach(t=>shift(t, follow(t)));
+    // いちばん長い横の辺・縦の辺をグリッドの線に乗せる
+    const g = { x:0, y:0 };
+    for (const ax of ["x","y"]){
+      const s = snapped.filter(q=>q.ax===ax).sort((a,b)=>b.len-a.len)[0];
+      if (s) g[ax] = Math.round(s.pos/grid)*grid - s.pos;
+    }
+    for (const p of parts){ p.nodes.forEach(q=>shift(q, g)); (p.holes||[]).forEach(h=>h.forEach(q=>shift(q, g))); }
+    riders.forEach(r=>r.nodes.forEach(q=>shift(q, g)));
+    texts.forEach(t=>shift(t, g));
+    applyNotches(notches);
+    for (const p of parts) if (p.symAxis!==undefined){
+      if (Math.abs(deg) > 0.01){ delete p.symAxis; delete p.symPair; } else resyncSymAxis(p);
+    }
+    edges += snapped.length; maxRot = Math.max(maxRot, Math.abs(deg)); moved = Math.max(moved, Math.hypot(g.x, g.y));
+  }
+  if (noClue === units.size){
+    project.parts = JSON.parse(before); project.texts = JSON.parse(texts0);
+    toast("丸い形なので、まっすぐにする目安の辺がありません"); render(); return;
+  }
+  if (maxRot < 0.005 && maxFix < 0.01 && moved < 0.01){
+    project.parts = JSON.parse(before); project.texts = JSON.parse(texts0);
+    toast("もうグリッドにぴったり合っています"); render(); return;
+  }
+  savedToFile = false; pushUndoSnapshot(undo0);
+  saveLocal(); render();
+  toast("⊞ " + maxRot.toFixed(1) + "度回して、" + (edges ? edges + "本の辺をまっすぐにしました（形の直しは最大" + maxFix.toFixed(1) + "mm）" : "向きをそろえました")
+        + "　⌘Zで戻せます");
 }
 // Duplicate the part(s) that own the selected points, placing copies beside them.
 function duplicateSelection(){
@@ -4335,6 +4521,8 @@ function updateActionBar(){
   const ids = [...new Set(multiSel.map(m=>m.partId))];
   // duplicate makes most sense on a whole part
   document.getElementById("ab-dup").style.display = (whole || ids.length>=2) ? "" : "none";
+  // ⊞ まっすぐ：布のパーツをまるごと選んでいる時だけ
+  document.getElementById("ab-straight").style.display = wholePartsInSel().some(straightenable) ? "" : "none";
   // grouping: available when 2+ parts selected; ungroup when any selected part is grouped
   const anyGrouped = ids.some(id=>{ const p=project.parts.find(pp=>pp.id===id); return p && p.group; });
   document.getElementById("ab-group").style.display   = ids.length>=2 ? "" : "none";
@@ -7778,6 +7966,7 @@ document.getElementById("ab-mv-right").addEventListener("click", ()=>abStep(1,0)
 document.getElementById("ab-mv-up").addEventListener("click",    ()=>abStep(0,-1));  // 画面の縦は下が＋
 document.getElementById("ab-mv-down").addEventListener("click",  ()=>abStep(0,1));
 document.getElementById("ab-dup").addEventListener("click", duplicateSelection);
+document.getElementById("ab-straight").addEventListener("click", ()=> straightenParts(wholePartsInSel().map(p=>p.id)));
 document.getElementById("ab-fliph").addEventListener("click", ()=>flipSelection("h"));
 document.getElementById("ab-flipv").addEventListener("click", ()=>flipSelection("v"));
 // パーツの合体：アイコンを押すと下にメニューが開き、そこでやり方を選ぶ
@@ -8697,7 +8886,8 @@ phEl("pi-file").addEventListener("change", (e)=>{
 const PH_NOTE1 = "写真に一緒に写した<b>基準の四角（A4の紙など）</b>の四隅に、オレンジの丸を4つとも合わせてください。"
   + "丸をつかむと拡大鏡が出ます。下に基準の実際の大きさを入れたら「次へ」。";
 const PH_NOTE2 = "見つかった型紙が<b>青</b>で囲まれています。クリック（タップ）で取り込む／取り込まないを切り替えます。"
-  + "うまく拾えない時は<b>「🎯 型紙の色を教える」</b>を押して型紙をタップするか、「感度」を動かしてください。";
+  + "うまく拾えない時は<b>「🎯 型紙の色を教える」</b>を押して型紙をタップするか、「感度」を動かしてください。"
+  + "形が少しずれている所は、<b>白い■をドラッグ</b>して直せます（⌘Zで1つ戻す）。";
 function phOpen(step){
   PHOTO.step = step;
   phEl("pi-shade").classList.add("show"); phEl("pi-dlg").classList.add("show");
@@ -8711,7 +8901,7 @@ function phOpen(step){
 }
 function phClose(){
   phEl("pi-shade").classList.remove("show"); phEl("pi-dlg").classList.remove("show");
-  PHOTO.drag = -1;
+  PHOTO.drag = -1; PHOTO.ndrag = null; PHOTO.nundo = [];
 }
 const phOpenNow = ()=> phEl("pi-dlg").classList.contains("show");
 function phResize(){
@@ -8799,8 +8989,11 @@ function phDraw2(g){
     if (f.sel){
       g.fillStyle = "rgba(37,99,235,.28)"; g.fill();
       g.strokeStyle = "#2563eb"; g.lineWidth = 2.5; g.stroke();
-      g.fillStyle = "#fff"; g.strokeStyle = "#2563eb"; g.lineWidth = 1;
-      for (const p of nd){ const [x,y] = T(p.x,p.y); g.fillRect(x-2.5,y-2.5,5,5); g.strokeRect(x-2.5,y-2.5,5,5); }
+      g.strokeStyle = "#2563eb"; g.lineWidth = 1.5;
+      nd.forEach((p, i)=>{
+        const [x,y] = T(p.x,p.y), on = PHOTO.ndrag && PHOTO.ndrag.f === f && PHOTO.ndrag.i === i;
+        g.fillStyle = on ? "#f97316" : "#fff"; g.fillRect(x-4,y-4,8,8); g.strokeRect(x-4,y-4,8,8);
+      });
     } else {
       g.setLineDash([5,4]); g.strokeStyle = "#e5e7eb"; g.lineWidth = 1.5; g.stroke(); g.setLineDash([]);
     }
@@ -8810,12 +9003,50 @@ function phDraw2(g){
     g.fillStyle = f.sel ? "#2563eb" : "rgba(55,65,81,.85)"; g.fillRect(lx, ly-18, tw+8, 16);
     g.fillStyle = "#fff"; g.fillText(label, lx+4, ly-6);
   }
+  if (PHOTO.ndrag && PHOTO.ndrag.moved) phLoupe2(g);
   const n = PHOTO.found.filter(f=>f.sel).length;
   phEl("pi-go").textContent = "取り込む（" + n + "個）";
   phEl("pi-go").disabled = !n;
   phEl("pi-count").textContent = PHOTO.found.length ? "" : "型紙が見つかりません。感度を上げてみてください";
 }
-
+// ②の画面でポイントを動かしている時の拡大鏡（取り込み後の写真を4倍で）
+function phLoupe2(g){
+  const wp = PHOTO.warp, v = PHOTO.vw, d = PHOTO.ndrag, p = d.f.nodes[d.i], R = 78, z = v.s*4;
+  const px = (p.x-wp.ox)*wp.ppm, py = (p.y-wp.oy)*wp.ppm, sx = v.ox + px*v.s;
+  const cx = sx < v.W/2 ? v.W - R - 14 : R + 14, cy = R + 14;
+  g.save(); g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.clip();
+  g.fillStyle = "#111"; g.fillRect(cx-R, cy-R, 2*R, 2*R);
+  g.drawImage(PHOTO.warpCv, px - R/z, py - R/z, 2*R/z, 2*R/z, cx-R, cy-R, 2*R, 2*R);
+  // となりの辺も一緒に見せる
+  const k = wp.ppm*z, L = (q)=>[cx + (q.x-p.x)*k, cy + (q.y-p.y)*k], nd = d.f.nodes, n = nd.length;
+  g.beginPath();
+  for (const j of [(d.i-1+n)%n, d.i]){
+    const A = nd[j], B = nd[(j+1)%n];
+    g.moveTo(...L(A));
+    if (A.hOut || B.hIn){
+      const c1 = A.hOut ? { x:A.x+A.hOut.x, y:A.y+A.hOut.y } : A, c2 = B.hIn ? { x:B.x+B.hIn.x, y:B.y+B.hIn.y } : B;
+      g.bezierCurveTo(...L(c1), ...L(c2), ...L(B));
+    } else g.lineTo(...L(B));
+  }
+  g.strokeStyle = "#2563eb"; g.lineWidth = 2; g.stroke();
+  g.restore();
+  g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.lineWidth = 3; g.strokeStyle = "#f97316"; g.stroke();
+  g.beginPath(); g.moveTo(cx-8,cy); g.lineTo(cx+8,cy); g.moveTo(cx,cy-8); g.lineTo(cx,cy+8);
+  g.lineWidth = 1; g.strokeStyle = "#f97316"; g.stroke();
+}
+// 型紙の外寸（ラベル用）をポイントから計り直す
+function phNodesBB(f){
+  const nd = f.nodes, n = nd.length; let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const add = (q)=>{ x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y); };
+  for (let i=0;i<n;i++){
+    const A = nd[i], B = nd[(i+1)%n];
+    if (!(A.hOut || B.hIn)){ add(A); continue; }
+    const c1 = A.hOut ? { x:A.x+A.hOut.x, y:A.y+A.hOut.y } : A, c2 = B.hIn ? { x:B.x+B.hIn.x, y:B.y+B.hIn.y } : B;
+    for (let t=0;t<1;t+=0.05){ const u = 1-t;
+      add({ x:u*u*u*A.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*B.x, y:u*u*u*A.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*B.y }); }
+  }
+  f.bb = { x0, y0, x1, y1 };
+}
 const phCv = phEl("pi-cv");
 function phLocal(e){ const r = phCv.getBoundingClientRect(); return { x:e.clientX-r.left, y:e.clientY-r.top }; }
 phCv.addEventListener("pointerdown", (e)=>{
@@ -8835,21 +9066,50 @@ phCv.addEventListener("pointerdown", (e)=>{
       if (phTeachAt(X, Y)){ PHOTO.found = []; phEl("pi-sens").value = 0; phDetect(); }
       phTeachUI(); phDraw(); return;
     }
+    // 選んである型紙の白い■の近くなら、そのポイントをつかむ（指でも当たるように広め）
+    const k = wp.ppm*v.s; let grab = null, bd = 16;
+    for (const f of PHOTO.found){
+      if (!f.sel) continue;
+      f.nodes.forEach((p, i)=>{ const d = Math.hypot(v.ox+(p.x-wp.ox)*k-m.x, v.oy+(p.y-wp.oy)*k-m.y); if (d < bd){ bd = d; grab = { f, i }; } });
+    }
+    if (grab){
+      const p = grab.f.nodes[grab.i];
+      PHOTO.nundo = (PHOTO.nundo || []).concat([{ f:grab.f, i:grab.i, x:p.x, y:p.y }]).slice(-50);
+      // 動かさずに離したら、ふつうのクリック（取り込む／取り込まないの切り替え）として扱う
+      PHOTO.ndrag = { f:grab.f, i:grab.i, dx:p.x-X, dy:p.y-Y, sx:m.x, sy:m.y, moved:false };
+      phCv.setPointerCapture(e.pointerId); e.preventDefault(); phDraw(); return;
+    }
     let hit = null;
     for (const f of PHOTO.found) if (phInRing(f.ring, X, Y) && (!hit || f.area < hit.area)) hit = f;
     if (hit){ hit.sel = !hit.sel; phDraw(); }
   }
 });
 phCv.addEventListener("pointermove", (e)=>{
+  if (PHOTO.ndrag){
+    const m = phLocal(e), v = PHOTO.vw, wp = PHOTO.warp, d = PHOTO.ndrag, p = d.f.nodes[d.i];
+    if (!d.moved && Math.hypot(m.x-d.sx, m.y-d.sy) < 5) return;   // 手ぶれ程度は動かしたことにしない
+    d.moved = true;
+    p.x = wp.ox + (m.x-v.ox)/v.s/wp.ppm + d.dx;
+    p.y = wp.oy + (m.y-v.oy)/v.s/wp.ppm + d.dy;
+    phNodesBB(d.f); phDraw(); return;
+  }
   if (PHOTO.drag < 0) return;
   const m = phLocal(e), v = PHOTO.vw, p = PHOTO.corners[PHOTO.drag];
   p.x = Math.max(0, Math.min(PHOTO.sw, (m.x-v.ox)/v.s + PHOTO.grab.x));
   p.y = Math.max(0, Math.min(PHOTO.sh, (m.y-v.oy)/v.s + PHOTO.grab.y));
   phDraw();
 });
-const phUp = ()=>{ if (PHOTO.drag >= 0){ PHOTO.drag = -1; phDraw(); } };
+const phUp = ()=>{
+  const d = PHOTO.ndrag;
+  if (d){
+    PHOTO.ndrag = null;
+    if (!d.moved){ (PHOTO.nundo || []).pop(); d.f.sel = !d.f.sel; }
+    phDraw();
+  }
+  if (PHOTO.drag >= 0){ PHOTO.drag = -1; phDraw(); }
+};
 phCv.addEventListener("pointerup", phUp);
-phCv.addEventListener("pointercancel", phUp);
+phCv.addEventListener("pointercancel", ()=>{ if (PHOTO.ndrag) PHOTO.ndrag.moved = true; phUp(); });
 
 phEl("pi-x").addEventListener("click", phClose);
 document.querySelectorAll("[data-pi-ref]").forEach(b=> b.addEventListener("click", ()=>{
@@ -8884,6 +9144,12 @@ phEl("pi-teach-reset").addEventListener("click", ()=>{
 window.addEventListener("keydown", (e)=>{
   if (!phOpenNow()) return;
   if (e.key==="Escape") phClose();
+  // ②の画面で動かしたポイントを1つずつ戻す
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase()==="z" && PHOTO.step===2){
+    e.preventDefault();
+    const u = (PHOTO.nundo || []).pop();
+    if (u && PHOTO.found.includes(u.f)){ const p = u.f.nodes[u.i]; p.x = u.x; p.y = u.y; phNodesBB(u.f); phDraw(); }
+  }
   e.stopPropagation();
 }, true);
 
@@ -9060,10 +9326,26 @@ function phKMeans(pts, k){
 }
 // 写真の中から白い紙（基準）を探して、四隅を返す。見つからなければ null
 function phAutoCorners(){
+  // まずそのままの色で探す。見つからなければ、写真のいちばん明るい所（上位3%）を白とみなして
+  // 色かぶりを直してからもう一度（照明や床の照り返しで、紙が青っぽく・黄色っぽく写ることがある）
+  const d = PHOTO.src.data, N = PHOTO.sw*PHOTO.sh;
+  const got = phAutoCornersBy([1, 1, 1]);
+  if (got) return got;
+  const hist = new Uint32Array(766);
+  for (let i=0;i<N;i++){ const o = i*4; hist[d[o]+d[o+1]+d[o+2]]++; }
+  let cnt = 0, th = 765;
+  while (th > 0 && cnt < N*0.03){ cnt += hist[th]; th--; }
+  let ar = 0, ag = 0, ab = 0, n = 0;
+  for (let i=0;i<N;i++){ const o = i*4; if (d[o]+d[o+1]+d[o+2] > th){ ar += d[o]; ag += d[o+1]; ab += d[o+2]; n++; } }
+  if (!n || !ar || !ag || !ab) return null;
+  const mu = (ar+ag+ab)/3;
+  return phAutoCornersBy([mu/ar, mu/ag, mu/ab]);
+}
+function phAutoCornersBy(wb){
   const d = PHOTO.src.data, w = PHOTO.sw, h = PHOTO.sh, N = w*h;
   const m = new Uint8Array(N);
   for (let i=0;i<N;i++){
-    const o = i*4, r = d[o], g = d[o+1], b = d[o+2], lo = Math.min(r,g,b);
+    const o = i*4, r = d[o]*wb[0], g = d[o+1]*wb[1], b = d[o+2]*wb[2], lo = Math.min(r,g,b);
     m[i] = (lo > 165 && Math.max(r,g,b) - lo < 45) ? 1 : 0;
   }
   // 白いかたまりを大きい順に試し、四角でA4などの縦横比に合うものを紙とする
@@ -9298,14 +9580,20 @@ function phFitDP(raw, t1, t2){
   const step = per/(n-1) || 1;
   if (n < 4 || per < 3) return [[raw[0], null, null, raw[n-1]]];
   // ふちの揺れ（毛羽）の大きさを測る：6mmでならした線からのずれの平均
+  // 端の外側は端の点を中心に点対称に折り返して足す（端の向きが曲がらず、端の点も動かない）
+  const at = (arr, j)=>{
+    if (j < 0){ const q = arr[Math.min(n-1, -j)]; return { x:2*arr[0].x-q.x, y:2*arr[0].y-q.y }; }
+    if (j > n-1){ const q = arr[Math.max(0, 2*(n-1)-j)]; return { x:2*arr[n-1].x-q.x, y:2*arr[n-1].y-q.y }; }
+    return arr[j];
+  };
   const gs = (arr, sgm)=>{
     const Rr = Math.ceil(sgm*2.5), out = [];
     for (let i=0;i<n;i++){
       if (i === 0 || i === n-1){ out.push({ x:arr[i].x, y:arr[i].y }); continue; }
       let x = 0, y = 0, ws = 0;
       for (let k=-Rr;k<=Rr;k++){
-        const j = Math.max(0, Math.min(n-1, i+k)), v = Math.exp(-k*k/(2*sgm*sgm));
-        x += arr[j].x*v; y += arr[j].y*v; ws += v;
+        const q = at(arr, i+k), v = Math.exp(-k*k/(2*sgm*sgm));
+        x += q.x*v; y += q.y*v; ws += v;
       }
       out.push({ x:x/ws, y:y/ws });
     }
@@ -9317,18 +9605,11 @@ function phFitDP(raw, t1, t2){
   const noise = nc ? Math.sqrt(nss/nc) : 0;
   // 揺れより細かい凸凹は追わない：揺れが大きいふちほど、ならしを強く・許容を広くする
   const tolR = Math.max(0.7, 1.3*noise), tolM = Math.max(2.5, 4.5*noise);
-  // σ≒2.5mm（揺れが大きければ最大4mm）でならす（両端の点はそのまま）。半径2cmの曲線でも縮みは0.2mm以下
-  const sg = Math.max(0.8, Math.min(4, Math.max(2.5, 5*noise))/step), R = Math.ceil(sg*2.5), pts = [];
-  for (let i=0;i<n;i++){
-    if (i === 0 || i === n-1){ pts.push({ x:raw[i].x, y:raw[i].y }); continue; }
-    let x = 0, y = 0, ws = 0;
-    for (let k=-R;k<=R;k++){
-      const j = Math.max(0, Math.min(n-1, i+k)), v = Math.exp(-k*k/(2*sg*sg));
-      x += raw[j].x*v; y += raw[j].y*v; ws += v;
-    }
-    pts.push({ x:x/ws, y:y/ws });
-  }
-  const h = Math.max(1, Math.round(3/step)), e4 = Math.max(1, Math.round(4/step));
+  // σ≒2.5mm（揺れが大きいほど強く、最大8mm）でならす（両端の点はそのまま）。
+  // ブークレなどは毛羽が1〜2cmのゆるい凸凹になるので、それごとならさないと点が増える
+  const pts = gs(raw, Math.max(0.8, Math.min(8, Math.max(2.5, 15*noise))/step));
+  // 端（角）の向きは12mm先までで測る。毛羽で角の先がつぶれていても、辺の向きどおりに出す
+  const h = Math.max(1, Math.round(3/step)), e4 = Math.max(1, Math.min(Math.round(12/step), Math.floor((n-1)/3)));
   const tan = (i)=> vnorm(vsub(pts[Math.min(n-1, i+h)], pts[Math.max(0, i-h)]));
   const T0 = t1 || vnorm(vsub(pts[Math.min(n-1, e4)], pts[0]));
   const TN = t2 || vnorm(vsub(pts[Math.max(0, n-1-e4)], pts[n-1]));
@@ -9372,10 +9653,10 @@ function phFitDP(raw, t1, t2){
   for (let b=m-1; b>0; b=from[b]){ if (from[b] < 0) return fitSpan(raw, T0, TN, 1.2, 0); chain.push(from[b]); }
   chain.reverse();
   const segs = chain.slice(1).map((b, k)=> seg[b]);
-  // 1cmに満たない短い曲線は、となりとまとめて当てはめ直す（少しだけ許容をゆるめる）
+  // 2.5cmに満たない短い曲線（角のきわに出やすい）は、となりとまとめて当てはめ直す（少しだけ許容をゆるめる）
   const blen = (bz)=> Math.hypot(bz[3].x-bz[0].x, bz[3].y-bz[0].y);
   for (let k=0; k<segs.length && segs.length > 1; ){
-    if (blen(segs[k]) >= 10){ k++; continue; }
+    if (blen(segs[k]) >= 25){ k++; continue; }
     const tryMerge = (j)=>{                          // segs[j] と segs[j+1] をまとめる
       if (j < 0 || j+1 >= segs.length) return null;
       const a = chain[j], c = chain[j+2];
@@ -9409,7 +9690,10 @@ function phBlendEnds(seg, A, B){
 function phPreferLA(la, dp){
   if (!la) return false;
   if (!dp) return true;
-  return !(dp.length <= la.length-2 || dp.length < la.length*0.75);
+  if (dp.length <= la.length-2 || dp.length < la.length*0.75) return false;
+  // 8cm以上の直線が無いなら（毛羽で短い直線・短い円弧がはさまっただけ）、同じ本数以下ならなめらかな方
+  const longLine = la.some(c=> !c[1] && Math.hypot(c[3].x-c[0].x, c[3].y-c[0].y) >= 80);
+  return longLine || dp.length > la.length;
 }
 // 角の無い、ひと回りの形（直線も真円でもない）。いちばんまっすぐな所を切れ目にして当てはめる
 function phFitDPClosed(ring){
