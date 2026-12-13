@@ -1965,6 +1965,16 @@ function duplicateSelection(){
 }
 
 // Delete selected points; if a part loses everything, delete the whole part.
+// パーツをまるごと選んだ状態にする（Delete・移動・回転などが、そのまま効くように）
+function selectWholeParts(ids){
+  multiSel = []; selTexts = []; selVertex = null; selEdge = null; selMode = "part";
+  for (const id of ids){
+    const p = project.parts.find(q=>q.id===id); if (!p) continue;
+    p.nodes.forEach((_,i)=>multiSel.push({ partId:id, idx:i }));
+    (p.holes||[]).forEach((h,hi)=>h.forEach((_,i)=>multiSel.push({ partId:id, idx:i, hole:hi })));
+  }
+  selectedPartId = ids.length ? ids[ids.length-1] : null;
+}
 function deleteSelection(){
   if (!multiSel.length && !selTexts.length) return; pushUndo();
   if (selTexts.length){ project.texts = project.texts.filter(t=>!selTexts.includes(t.id)); selTexts = []; }
@@ -5938,7 +5948,13 @@ svg.addEventListener("mousedown", (e)=>{
   svgRect = svg.getBoundingClientRect();   // toolbar height can change -> refresh once per gesture
   shiftDown = e.shiftKey;
   // 図面の上で押した時は、ブラウザの文字選択を始めさせない（文字が青く反転するのを防ぐ）
-  if (editingTextId==null) e.preventDefault();
+  if (editingTextId==null){
+    // 既定の動きを止めると、直前に触った欄（名前・数字・チェックなど）にキーの行き先が残り、
+    // パーツを選んで Delete を押しても消えない。図面を押したら欄から手を離す
+    const ae = document.activeElement;
+    if (ae && ae !== document.body && ae.blur) ae.blur();
+    e.preventDefault();
+  }
   // Macだけ「control+クリック＝右クリック」。Windowsでは Ctrl は Ctrl+Z などを
   // 押すために握っているキーなので、これをやると意図せずメニューが出てしまう。
   if (e.button===2 || (IS_MAC && e.button===0 && e.ctrlKey)){
@@ -7101,7 +7117,13 @@ svg.addEventListener("wheel", (e)=>{
 }, { passive: false });
 
 window.addEventListener("keydown", (e)=>{
-  if (e.target.tagName === "INPUT") return;
+  if (e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT") return;
+  if (e.target.tagName === "INPUT"){
+    // 文字や数字を打つ欄では、キーはその欄のもの。
+    // チェック欄・スライダー・色は打ち込む欄ではないので、Delete や ⌘Z は図面に効かせる
+    if (!/^(checkbox|radio|range|color|button)$/.test(e.target.type)) return;
+    if (/^(Arrow|Home|End|Page|Enter|Tab| )/.test(e.key)) return;
+  }
   // 設定を開いている間は、下の図面側のショートカットを効かせない
   if (document.getElementById("set-dlg").classList.contains("show")){
     if (e.key==="Escape"){ e.preventDefault(); closeSettings(); }
@@ -7196,10 +7218,11 @@ window.addEventListener("keydown", (e)=>{
     moveSelectionBy(dx, dy);
     return;
   }
-  if ((e.key==="Delete"||e.key==="Backspace") && tool==="select" && multiSel.length){
+  if ((e.key==="Delete"||e.key==="Backspace") && tool==="select" && (multiSel.length || selTexts.length)){
     e.preventDefault(); deleteSelection(); return;
   }
-  if ((e.key==="Delete"||e.key==="Backspace") && tool==="edit_disabled" && selectedPartId && e.target.tagName!=="INPUT"){
+  // 描いた直後など、点は選ばれていないがパーツが選ばれて見えている時も、そのパーツを消す
+  if ((e.key==="Delete"||e.key==="Backspace") && tool==="select" && selectedPartId && !selVertex && !selEdge){
     e.preventDefault(); deletePart(selectedPartId);
   }
 });
@@ -7224,7 +7247,10 @@ document.getElementById("part-list").addEventListener("click", (e)=>{
       d.classList.toggle("selected", d.dataset.part === selectedPartId));
     return;
   }
-  selectedPartId = item.dataset.part; selVertex = null; render();
+  // 選択ツールなら、図面の上でクリックした時と同じ「まるごと選んだ」状態にする
+  if (tool==="select") selectWholeParts([item.dataset.part]);
+  else { selectedPartId = item.dataset.part; selVertex = null; }
+  render();
 });
 
 // ----- drag the grip to reorder parts (also changes front/back stacking) -----
@@ -10204,12 +10230,14 @@ function phImport(){
   for (const f of sel){ minx = Math.min(minx, f.bb.x0); miny = Math.min(miny, f.bb.y0); }
   const b = contentBounds();
   const dx = b ? b.maxx + 50 - minx : -minx, dy = b ? b.miny - miny : -miny;
+  const made = [];
   for (const f of sel){
     const nodes = f.nodes.map(nd=>({ x: nd.x+dx, y: nd.y+dy,
       hIn: nd.hIn ? { x:nd.hIn.x, y:nd.hIn.y } : null, hOut: nd.hOut ? { x:nd.hOut.x, y:nd.hOut.y } : null }));
-    newPart(nodes, true);
+    made.push(newPart(nodes, true).id);
   }
   phClose();
+  setTool("select"); selectWholeParts(made);      // すぐに ⊞まっすぐ・移動・Delete ができるように
   saveLocal(); fitView();
   toast(sel.length + "個の型紙をパーツにしました（⌘Zで取り消せます）");
 }
